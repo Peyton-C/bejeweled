@@ -1,5 +1,5 @@
 # Beat grids and sections
-`bejeweled analyze` gives a stem file a beat grid, and a cue at the start of each section of the song, in tags Mixxx reads when it imports the file. Only the tags are rewritten, the audio is never touched, so it is quick and works on stem files from any tool.
+`bejeweled analyze` gives a stem file a beat grid in tags Mixxx reads when it imports the file, and with `--mixxx` writes the grid and a cue at the start of each section of the song into Mixxx's library. Only the tags are rewritten, the audio is never touched, so it is quick and works on stem files from any tool.
 
 ```sh
 uv sync --extra grid
@@ -23,14 +23,25 @@ Mixxx draws every bar as four beats. A song in another meter keeps its beats, bu
 
 bejeweled locks the BPM, so Mixxx keeps the grid instead of analysing the track again over it.
 
+## Double and half time
+Beat This counts half-time hip-hop at its slow pulse, 70 for Ni**as In Paris and 81 for Like That, where most DJ software and BPM sites count 140 and 162. Neither is wrong, and no tempo range can choose for you: a piano ballad at 69 is right at 69. Pass `--double` or `--half` for a song you count the other way.
+
+```sh
+bejeweled analyze "Like That.stem.mp4" --double --mixxx
+```
+
+The grid keeps its downbeats, and doubling puts a beat exactly halfway between each two, so it is as tight as before. Analysing the song again without the flag goes back to Beat This's count.
+
 ## Sections
 Sections come from Apple Music's lyrics, as OutOfTheWoods saves them. Point `folder` under `[lyrics]` at where it saves them, and bejeweled finds a song's lyrics by its artist and title, ignoring any title marker. Pass `--lyrics` to give one file's directly.
 
-Apple labels the sung parts of a song and times them to the word, so the labels can be trusted, but nothing between them is labelled. bejeweled adds an Intro when more than a bar plays before anything is sung. Repeats of a part in a row are one cue, and a part that comes back is numbered, Chorus 1, Chorus 2. Each cue moves to the nearest bar line, since a sung part often starts on a pickup before it.
+Section cues go on hotcues 9 to 32 in Mixxx's library, written with `--mixxx`, so hotcues 1 to 8, the ones skins and controllers show, stay free for your own. They are not written into the file, since Mixxx imports a file's cues onto 1 to 8. A section cue an earlier bejeweled put in a file is taken out of it.
+
+Apple labels the sung parts of a song and times them to the word, so the labels can be trusted, but nothing between them is labelled. Apple splits a section into blocks of a few lines, and bejeweled gives each section one cue. Pass `--phrases` for a cue on every block, lettered within its section: Verse 1a, Verse 1b. bejeweled adds an Intro when more than a bar plays before anything is sung. Repeats of a part in a row are one cue, and a part that comes back is numbered, Chorus 1, Chorus 2. Each cue moves to the nearest bar line, since a sung part often starts on a pickup before it.
 
 Lyrics only fit the edit Apple streams. bejeweled refuses lyrics whose length differs from the file's by more than a second, which is what a Festival cut or an extended mix looks like, and leaves that file without sections.
 
-A song with no lyrics keeps the cues it already had.
+A song with no lyrics keeps the section cues it already had.
 
 | Part | Colour |
 | --- | --- |
@@ -45,29 +56,33 @@ A song with no lyrics keeps the cues it already had.
 The colours are Mixxx's own hotcue colours.
 
 ## Mixxx
-Mixxx reads the grid and the cues when it first imports a file, from the beat grid and cue tags Serato writes. That has limits, and `--mixxx` gets round them by writing to Mixxx's library directly.
+Mixxx reads the grid when it first imports a file. It does not read the file again for a track already in the library, unless you use Metadata, Import From File Tags on it, and a track whose BPM is locked keeps its grid even then. `--mixxx` writes the grid and the section cues into Mixxx's library directly, for tracks already in it.
 
-| Limit | What to do |
+```sh
+bejeweled analyze ~/Music/Stems/*.stem.mp4 --mixxx
+```
+
+Quit Mixxx first. bejeweled refuses to write while it is open, because Mixxx keeps tracks in memory and would write its own over them. A file not in the library is left to its tags.
+
+| A track in the library with | Is |
 | --- | --- |
-| A track already in the library is not read again | Use Metadata, Import From File Tags on it in Mixxx, or pass `--mixxx` |
-| A track whose BPM is locked keeps its grid, which includes any bejeweled analysed before | Pass `--mixxx` |
-| Mixxx imports eight cues from a file | Pass `--mixxx` for up to Mixxx's 36 |
-| A track with hotcues of its own imports none | Use Clear, Hotcues on it in Mixxx first, or pass `--mixxx --replace-cues` |
+| A locked BPM | Kept, unless the grid is one bejeweled wrote, or you pass `--replace-grid` |
+| Cues on hotcues 1 to 8 | Never touched |
+| Section cues bejeweled wrote on 9 to 32 | Replaced |
+| Other cues on 9 to 32 | Kept with the sections left off, unless you pass `--replace-cues` |
+| Section cues an earlier bejeweled put on 1 to 8 | Moved to 9 and up, where they are the same section in the same place |
 
-Past eight, the file keeps the parts a mix goes in or out on. Pre-choruses go first, then post-choruses, then verses, the latest first, and bejeweled prints what was left out.
+A lock is how Mixxx marks a grid not to change, so lock a grid you have corrected by hand and bejeweled will leave it. Mixxx does not lock a grid when you move it.
 
-Quit Mixxx before passing `--mixxx`. bejeweled refuses to write while it is open, because Mixxx keeps tracks in memory and would write its own over them. A file not in the library is left to its tags. A track with hotcues keeps them unless you pass `--replace-cues`.
+With Synchronize library track metadata to file tags on and Serato metadata export off, Mixxx removes the Serato tags from a file when it writes the file's metadata back, so a file Mixxx has written loses the grid in its tags. The grid stays in Mixxx's library, and bejeweled still recognises it as its own.
 
 Before its first write bejeweled copies the database to `mixxx-backups` in its config folder. bejeweled looks for the library where Mixxx keeps it. Set `library` under `[mixxx]` if yours is elsewhere, and `write = true` to make `--mixxx` the default.
 
 ## Inside the file
-The grid and cues are Serato's tags, in iTunes freeform atoms named `com.serato.dj:beatgrid` and `com.serato.dj:markersv2`, written the way Serato writes them. They are base64 text around a binary payload.
+The grid is Serato's beat grid tag, in an iTunes freeform atom named `com.serato.dj:beatgrid`, written the way Serato writes it, base64 text around a binary payload. It holds a marker wherever the tempo moves, with the number of beats until the next, and the tempo after the last.
 
-| Tag | Holds |
-| --- | --- |
-| `beatgrid` | A marker wherever the tempo moves, with the number of beats until the next, and the tempo after the last |
-| `markersv2` | Up to eight hotcues with their label and colour, and the BPM lock |
+The BPM lock goes in Serato's cue tag, `com.serato.dj:markersv2`. bejeweled sets only the lock there, and keeps the cues, loops and track colour already in it.
 
-When bejeweled rewrites `markersv2` it keeps the track colour, loops and anything else already in it, and replaces only the cues and the lock.
+bejeweled keeps the last eight grids it wrote to a file in a freeform atom named `bejeweled:grids`. That is how it tells a lock Mixxx set when it imported one of them from a lock set by hand.
 
 In Mixxx's library, a grid at one tempo is a `BeatGrid-2.0`, a first beat and a BPM, and any other is a `BeatMap-1.0` listing every beat.

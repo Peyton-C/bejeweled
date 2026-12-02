@@ -79,6 +79,11 @@ def write_ni(stem_set: StemSet, out_path: str, cfg: dict, *, merge=None, codec=N
 
 # --------------------------------------------------------------------------- analyze
 
+# Where bejeweled keeps the grids it has written to a file
+BEJEWELED_MEAN = "bejeweled"
+GRIDS_TAG = "grids"
+GRIDS_KEPT = 8
+
 @dataclass
 class Analyzed:
     """What `analyze_file` found and wrote."""
@@ -110,14 +115,16 @@ def after_write(stem_set: StemSet, out_path: str, cfg: dict, analyze: bool | Non
 
 def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None = None,
                  sections: bool = True, mixxx: bool | None = None,
-                 mixxx_library: str | None = None, replace_cues: bool = False,
-                 device: str | None = None) -> Analyzed:
-    """Give an MP4 a beat grid and section cues as Serato tags, and optionally write
-    them to Mixxx's library too.
+                 mixxx_library: str | None = None, replace_grid: bool = False,
+                 replace_cues: bool = False, tempo: float | None = None,
+                 phrases: bool = False, device: str | None = None) -> Analyzed:
+    """Give an MP4 a beat grid as Serato tags, and with `mixxx` write it and the song's
+    section cues into Mixxx's library.
 
-    The grid is Beat This's, fitted to a tempo with changes. The sections come from
-    Apple Music's lyrics, `lyrics` or the file in the configured folder whose artist and
-    title match. Only tags are rewritten, the audio is never touched.
+    The grid is Beat This's, fitted to a tempo with changes and following the music
+    where it drifts, doubled or halved by `tempo`. The sections come from Apple Music's
+    lyrics, `lyrics` or the file in the configured folder whose artist and title match.
+    Only tags are rewritten, the audio is never touched.
     """
     from . import beatgrid, serato
     from . import ffmpeg as ff
@@ -129,6 +136,8 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
         raise FileNotFoundError(f"no such file: {path}")
     if not path.lower().endswith((".mp4", ".m4a")):
         raise ValueError(f"{os.path.basename(path)} is not an MP4, and only MP4s carry these tags")
+    if tempo not in (None, 1, 2, 0.5):
+        raise ValueError("the grid is doubled or halved")
 
     mixxx_cfg = cfg.get("mixxx", {})
     if mixxx is None:
@@ -151,6 +160,9 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
             result.grid, result.downbeat_found = found.grid, found.downbeat_found
             result.off_grid = found.off_grid
             result.grid_source = found.source
+            if tempo in (2, 0.5):
+                result.grid = beatgrid.rescale(found.grid, tempo, duration)
+                result.off_grid = beatgrid.off_grid(found.beats, result.grid)
         except beatgrid.GridError as e:
             if "Beat This" in str(e):
                 raise
@@ -163,24 +175,44 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
         if result.lyrics:
             try:
                 parts = sec.read_sections(result.lyrics, duration)
-                result.cues = sec.to_cues(parts, result.grid, duration)
+                result.cues = sec.to_cues(parts, result.grid, duration, phrases=phrases)
             except sec.LyricsError as e:
                 result.lyrics_error = str(e)
+
+    held = ni_stem.read_freeform(path, serato.MEAN)
+    # The grids bejeweled wrote before, which is how a lock it caused is told apart
+    # from one set by hand. A file analysed again after Mixxx imported it holds a
+    # newer grid than Mixxx's, so the last few are kept, not only the latest.
+    written = ni_stem.read_freeform(path, BEJEWELED_MEAN).get(GRIDS_TAG, "").split()
+    # A file analysed before the history was kept holds its grid only in the Serato tag
+    current = "".join(held.get(serato.BEATGRID, "").split())
+    ours = []
+    for tag in dict.fromkeys(written + ([current] if current else [])):
+        try:
+            ours.append(beatgrid.from_markers(*serato.read_beatgrid(tag)).beat_times(duration))
+        except (ValueError, struct.error, IndexError):
+            continue
+
     tags = {}
     if result.grid is not None:
         tags[serato.BEATGRID] = serato.beatgrid(result.grid.markers(), result.grid.tempos[-1])
-    if result.grid is not None or result.cues:
-        # Cues are replaced only by new ones, so a song with no lyrics keeps the cues
-        # and loops it had, from Serato or an earlier run
-        existing = ni_stem.read_freeform(path, serato.MEAN).get(serato.MARKERS2)
-        try:
-            serato.entries_of(existing) if existing else None
-        except (ValueError, struct.error):
-            existing = None
-        kept, result.left_out = sec.fit(result.cues)
+        # One line each, so the Serato base64 loses its line breaks
+        latest = "".join(tags[serato.BEATGRID].split())
+        history = [tag for tag in written if tag != latest][-(GRIDS_KEPT - 1):] + [latest]
+        ni_stem.inject_itunes_tags(path, freeform={GRIDS_TAG: "\n".join(history)},
+                                   mean=BEJEWELED_MEAN)
+    existing = held.get(serato.MARKERS2)
+    try:
+        held_cues = serato.read_markers2(existing)[0] if existing else []
+    except (ValueError, struct.error):
+        existing, held_cues = None, []
+    # Section cues stay out of the file. Mixxx imports a file's cues onto hotcues 1 to
+    # 8, the ones set by hand, so they go into its library on 9 and up instead, and
+    # any an earlier version put in the file come out. Cues set in Serato stay.
+    others = [cue for cue in held_cues if not sec.is_section_label(cue.label)]
+    if result.grid is not None or len(others) != len(held_cues):
         tags[serato.MARKERS2] = serato.markers2(
-            [serato.Cue(i, cue.start, cue.label, cue.color) for i, cue in enumerate(kept)]
-            if result.cues else None,
+            others if len(others) != len(held_cues) else None,
             bpm_lock=True if result.grid is not None else None, existing=existing)
     if tags:
         ni_stem.inject_itunes_tags(path, freeform=tags, mean=serato.MEAN)
@@ -189,7 +221,10 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
         ni_stem.inject_itunes_tags(path, freeform={"BPM": bpm}, bpm=round(result.grid.bpm))
 
     if library is not None:
-        result.mixxx = library.write(path, result.grid, duration, result.cues, replace_cues)
+        from . import mixxx as mx
+        kept, result.left_out = sec.fit(result.cues, mx.SECTION_CUES)
+        result.mixxx = library.write(path, result.grid, duration, kept, ours=ours,
+                                     replace_grid=replace_grid, replace_cues=replace_cues)
     return result
 
 

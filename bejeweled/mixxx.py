@@ -1,10 +1,10 @@
 """A Mixxx library: writing a beat grid and section cues to a track already in it.
 
-Mixxx takes a grid and cues from a file's Serato tags only when it first imports the
-file, and takes no cues at all once a track has hotcues of its own. A track already in
-the library, or a song with more sections than Serato's eight hotcues, needs them
-written to the database instead. bejeweled updates the track's row and its hotcues and
-nothing else, and only while Mixxx is closed.
+Mixxx takes a grid from a file's Serato tags only when it first imports the file, and
+takes cues from a file only onto hotcues 1 to 8, the ones set by hand. So the grid of a
+track already in the library, and every section cue, are written to the database
+instead. bejeweled updates the track's row and its hotcues and nothing else, and only
+while Mixxx is closed.
 """
 from __future__ import annotations
 
@@ -15,11 +15,21 @@ import struct
 import subprocess
 from contextlib import contextmanager
 
+import numpy as np
+
 from . import config
 
-# Mixxx has 36 hotcues
-MAX_CUES = 36
+# Section cues go on hotcues 9 to 32, so 1 to 8, the ones skins and controllers show,
+# stay free for cues set by hand. Mixxx has 36.
+FIRST_SECTION_CUE = 8
+LAST_SECTION_CUE = 31
+SECTION_CUES = LAST_SECTION_CUE - FIRST_SECTION_CUE + 1
 _HOTCUE = 1
+# How closely a track's grid must match the one bejeweled last wrote to count as that
+# grid, allowing for Mixxx rounding beats to whole frames and Serato's 32-bit floats
+_SAME_GRID = 0.003
+# How far apart, in seconds, a section cue and an old copy of it may sit
+_SAME_CUE = 0.5
 
 # Where each kind of Mixxx build keeps its settings, newest first
 _LOCATIONS = (
@@ -104,6 +114,79 @@ def beats_blob(grid, duration: float, rate: int) -> tuple[str, bytes]:
     return "BeatMap-1.0", b"".join(_message(1, _beat(f)) for f in frames)
 
 
+def _varints(data: bytes, at: int, end: int):
+    """(field, wire type, value or payload) for each field of a protobuf message."""
+    while at < end:
+        key, at = _read_varint(data, at)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            value, at = _read_varint(data, at)
+            yield field, wire, value
+        elif wire == 1:
+            yield field, wire, struct.unpack_from("<d", data, at)[0]
+            at += 8
+        elif wire == 2:
+            size, at = _read_varint(data, at)
+            yield field, wire, data[at:at + size]
+            at += size
+        else:
+            raise ValueError(f"protobuf wire type {wire} is not in beats.proto")
+
+
+def _read_varint(data: bytes, at: int) -> tuple[int, int]:
+    value = shift = 0
+    while True:
+        byte = data[at]
+        at += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if not byte & 0x80:
+            return value, at
+
+
+def _frame(beat: bytes) -> int | None:
+    return next((v for f, w, v in _varints(beat, 0, len(beat)) if f == 1 and w == 0), None)
+
+
+def read_beats(version: str | None, blob: bytes | None, rate: int, duration: float):
+    """The beat times a beats column holds, or None for a format bejeweled cannot read."""
+    if not blob or not rate:
+        return None
+    try:
+        if version == "BeatGrid-2.0":
+            fields = {f: v for f, _, v in _varints(blob, 0, len(blob))}
+            bpm = next(v for f, w, v in _varints(fields[1], 0, len(fields[1])) if f == 1)
+            first = _frame(fields[2]) / rate
+            count = int((duration - first) * bpm / 60) + 1
+            return first + np.arange(max(count, 1)) * 60 / bpm
+        if version == "BeatMap-1.0":
+            frames = [_frame(v) for f, _, v in _varints(blob, 0, len(blob)) if f == 1]
+            return np.array([f for f in frames if f is not None], dtype=float) / rate
+    except (KeyError, StopIteration, IndexError, ValueError, TypeError, struct.error):
+        return None
+    return None
+
+
+def same_beats(these, those) -> bool:
+    """Whether two lists of beat times are the same grid where both run.
+
+    Both ways round, since every beat of a grid is also a beat of it doubled.
+    """
+    if these is None or those is None or len(these) < 2 or len(those) < 2:
+        return False
+    start, stop = max(these[0], those[0]), min(these[-1], those[-1])
+
+    def within(a, b):
+        inside = a[(a >= start - _SAME_GRID) & (a <= stop + _SAME_GRID)]
+        if len(inside) < 2:
+            return False
+        at = np.clip(np.searchsorted(b, inside), 1, len(b) - 1)
+        nearest = np.minimum(np.abs(inside - b[at - 1]), np.abs(inside - b[at]))
+        return bool(nearest.max() < _SAME_GRID)
+
+    return within(these, those) and within(those, these)
+
+
 # ---------------------------------------------------------------------- library
 
 class Library:
@@ -156,51 +239,75 @@ class Library:
 
     @staticmethod
     def find_track(db, path: str):
-        """The track's id and sample rate, or None when the file is not in the library."""
+        """The track's row, or None when the file is not in the library."""
         for candidate in dict.fromkeys((os.path.abspath(path), os.path.realpath(path))):
             row = db.execute(
-                "SELECT library.id, library.samplerate FROM library JOIN track_locations "
+                "SELECT library.id, library.samplerate, library.bpm_lock, library.beats, "
+                "library.beats_version FROM library JOIN track_locations "
                 "ON library.location = track_locations.id WHERE track_locations.location = ? "
                 "AND library.mixxx_deleted IS NOT 1", (candidate,)).fetchone()
             if row:
                 return row
         return None
 
-    def write(self, path: str, grid=None, duration: float = 0.0, cues=(),
-              replace_cues: bool = False) -> dict:
-        """Give a track its grid and hotcues. Returns what was done.
+    def write(self, path: str, grid=None, duration: float = 0.0, cues=(), *,
+              ours=None, replace_grid: bool = False, replace_cues: bool = False) -> dict:
+        """Give a track its grid and its section cues on hotcues 9 to 32.
 
-        A track with hotcues keeps them unless `replace_cues`, as Mixxx itself does
-        when it meets cues in a file.
+        A locked BPM means a grid to keep, so a locked track keeps its grid unless
+        `replace_grid`, or unless it is one of `ours`, the beat times of grids
+        bejeweled wrote to the file, which Mixxx locked when it imported one. Hotcues 1 to 8
+        are never touched. Section cues bejeweled wrote before are replaced, and any
+        other cue on 9 to 32 keeps all of them where they are unless `replace_cues`.
         """
+        from .sections import is_section_label
+
         with self.writing() as db:
             found = self.find_track(db, path)
             if found is None:
                 return {"in_library": False}
-            track_id, rate = found
-            done = {"in_library": True, "grid": False, "cues": 0, "kept_cues": 0}
+            track_id, rate, locked, beats, version = found
+            done = {"in_library": True, "grid": False, "locked": False, "cues": 0,
+                    "kept_cues": 0, "moved": 0}
+            if (grid is not None or cues) and not rate:
+                raise MixxxError(f"Mixxx has no sample rate for {path}, load it once first")
             if grid is not None:
-                if not rate:
-                    raise MixxxError(f"Mixxx has no sample rate for {path}, load it once first")
-                version, blob = beats_blob(grid, duration, rate)
-                db.execute("UPDATE library SET beats = ?, beats_version = ?, "
-                           "beats_sub_version = '', bpm = ?, bpm_lock = 1 WHERE id = ?",
-                           (blob, version, round(grid.bpm, 6), track_id))
-                done["grid"] = True
+                held = read_beats(version, beats, rate, duration)
+                # A lock with no grid behind it protects nothing: Mixxx locks a track it
+                # could not open on import, when the file's tags carry a lock
+                if (locked and beats and not replace_grid
+                        and not any(same_beats(held, o) for o in ours or ())):
+                    done["locked"] = True
+                else:
+                    version, blob = beats_blob(grid, duration, rate)
+                    db.execute("UPDATE library SET beats = ?, beats_version = ?, "
+                               "beats_sub_version = '', bpm = ?, bpm_lock = 1 WHERE id = ?",
+                               (blob, version, round(grid.bpm, 6), track_id))
+                    done["grid"] = True
             if cues:
-                existing = db.execute("SELECT COUNT(*) FROM cues WHERE track_id = ? AND type = ?",
-                                      (track_id, _HOTCUE)).fetchone()[0]
-                if existing and not replace_cues:
-                    done["kept_cues"] = existing
+                existing = db.execute(
+                    "SELECT id, label FROM cues WHERE track_id = ? AND type = ? AND hotcue >= ? "
+                    "AND hotcue <= ?", (track_id, _HOTCUE, FIRST_SECTION_CUE, LAST_SECTION_CUE)).fetchall()
+                others = [i for i, label in existing if not is_section_label(label)]
+                if others and not replace_cues:
+                    done["kept_cues"] = len(others)
                     return done
-                if not rate:
-                    raise MixxxError(f"Mixxx has no sample rate for {path}, load it once first")
-                db.execute("DELETE FROM cues WHERE track_id = ? AND type = ?", (track_id, _HOTCUE))
-                for index, cue in enumerate(cues[:MAX_CUES]):
+                db.executemany("DELETE FROM cues WHERE id = ?", [(i,) for i, _ in existing])
+                # Section cues on 1 to 8 came from tags an earlier bejeweled wrote. Only
+                # the ones that are the same section in the same place are taken off.
+                low = db.execute(
+                    "SELECT id, label, position FROM cues WHERE track_id = ? AND type = ? "
+                    "AND hotcue >= 0 AND hotcue < ?", (track_id, _HOTCUE, FIRST_SECTION_CUE)).fetchall()
+                moved = [i for i, label, position in low if any(
+                    cue.label == label and abs(cue.start - position / 2 / rate) < _SAME_CUE
+                    for cue in cues)]
+                db.executemany("DELETE FROM cues WHERE id = ?", [(i,) for i in moved])
+                done["moved"] = len(moved)
+                for index, cue in enumerate(cues[:SECTION_CUES], FIRST_SECTION_CUE):
                     # Positions count samples across both channels, two to a frame
                     db.execute("INSERT INTO cues (track_id, type, position, length, hotcue, "
                                "label, color) VALUES (?, ?, ?, 0, ?, ?, ?)",
                                (track_id, _HOTCUE, 2 * round(cue.start * rate), index, cue.label,
                                 int(cue.color.lstrip("#"), 16)))
-                done["cues"] = min(len(cues), MAX_CUES)
+                done["cues"] = min(len(cues), SECTION_CUES)
             return done

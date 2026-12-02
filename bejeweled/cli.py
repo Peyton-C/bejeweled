@@ -183,13 +183,26 @@ def build_parser() -> argparse.ArgumentParser:
                            "(default: the match in the folder under [lyrics])")
     p_an.add_argument("--no-grid", action="store_true", help="leave the beat grid alone")
     p_an.add_argument("--no-sections", action="store_true", help="add no section cues")
+    p_an.add_argument("--phrases", action="store_true",
+                      help="a cue for every block of lines Apple times, Verse 1a, Verse 1b, "
+                           "rather than one for each section")
+    count = p_an.add_mutually_exclusive_group()
+    count.add_argument("--double", action="store_const", dest="tempo", const=2,
+                       help="count the grid at double the tempo Beat This hears, such as "
+                            "half-time hip-hop")
+    count.add_argument("--half", action="store_const", dest="tempo", const=0.5,
+                       help="count the grid at half the tempo Beat This hears")
     p_an.add_argument("--mixxx", action=argparse.BooleanOptionalAction, default=None,
-                      help="also write them to Mixxx's library, for tracks already in it "
-                           "(default: write under [mixxx])")
+                      help="also write the grid, and section cues on hotcues 9 to 32, to "
+                           "Mixxx's library, for tracks already in it (default: write "
+                           "under [mixxx])")
     p_an.add_argument("--mixxx-library", help="mixxxdb.sqlite, or the folder holding it")
+    p_an.add_argument("--replace-grid", action="store_true",
+                      help="replace a grid whose BPM is locked in Mixxx's library, which "
+                           "is otherwise kept")
     p_an.add_argument("--replace-cues", action="store_true",
-                      help="replace a track's hotcues in Mixxx's library, which are "
-                           "otherwise kept")
+                      help="replace hotcues 9 to 32 in Mixxx's library that bejeweled did "
+                           "not set, which are otherwise kept")
 
     p_color = sub.add_parser("recolor", help="restyle existing stem files in place")
     p_color.add_argument("files", nargs="+")
@@ -654,6 +667,8 @@ def _analyze(args) -> int:
         raise ValueError("--lyrics is one song's, so it takes one file")
     if args.no_grid and args.no_sections:
         raise ValueError("--no-grid and --no-sections leave nothing to do")
+    if args.no_grid and args.tempo:
+        raise ValueError("--double and --half change the grid, which --no-grid leaves alone")
     from .beatgrid import GridError
     from .mixxx import MixxxError
 
@@ -666,7 +681,8 @@ def _analyze(args) -> int:
             result = jobs.analyze_file(
                 path, cfg, grid=not args.no_grid, lyrics=args.lyrics,
                 sections=not args.no_sections, mixxx=args.mixxx,
-                mixxx_library=args.mixxx_library, replace_cues=args.replace_cues)
+                mixxx_library=args.mixxx_library, replace_grid=args.replace_grid,
+                replace_cues=args.replace_cues, tempo=args.tempo, phrases=args.phrases)
         except (GridError, MixxxError):
             # Beat This missing or Mixxx open, which every file after would meet too
             raise
@@ -717,7 +733,9 @@ def _report_analysis(result, sections: bool = True) -> None:
     else:
         print("  " + ", ".join(f"{cue.label or '?'} {_clock(cue.start)}" for cue in result.cues))
         if result.left_out:
-            print(f"  past the 8 cues Serato tags hold: {', '.join(result.left_out)}")
+            print(f"  past hotcue 32, left out: {', '.join(result.left_out)}")
+        if result.mixxx is None:
+            print("  sections go into Mixxx's library, on hotcues 9 to 32, with --mixxx")
     _report_mixxx(result.mixxx)
 
 
@@ -728,11 +746,16 @@ def _report_mixxx(done) -> None:
         else:
             if done["grid"]:
                 print("  wrote the grid to Mixxx's library")
+            elif done["locked"]:
+                print("  kept the grid the track has in Mixxx, its BPM is locked, pass "
+                      "--replace-grid to replace it")
             if done["cues"]:
-                print(f"  wrote {done['cues']} cues to Mixxx's library")
+                print(f"  wrote {done['cues']} section cues to Mixxx's library, from hotcue 9")
+                if done["moved"]:
+                    print(f"  took {done['moved']} section cues an earlier version put on 1 to 8 off them")
             elif done["kept_cues"]:
-                print(f"  kept the {done['kept_cues']} hotcues the track has in Mixxx, "
-                      "pass --replace-cues to replace them")
+                print(f"  kept the {done['kept_cues']} hotcues the track has on 9 to 32 in "
+                      "Mixxx, pass --replace-cues to replace them")
 
 
 def _recolor(args) -> int:

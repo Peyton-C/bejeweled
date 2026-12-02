@@ -63,7 +63,7 @@ Each source is its own subcommand, so `bejeweled festival --help` lists what Fes
 | [Fortnite Festival](docs/festival.md) | Ripping tracks, the metadata Festival provides, and the count-in it puts on every song |
 | [Native Instruments stems](docs/ni.md) | What a `.stem.mp4` contains, which codecs work where, and what bejeweled writes inside it |
 | [Engine DJ](docs/engine.md) | Adding a song to an Engine DJ library with its stems, and what a `.stems` file contains |
-| [Beat grids and sections](docs/analyze.md) | Beat grids with tempo changes and section cues from Apple Music's lyrics, written as tags Mixxx imports or into Mixxx's library |
+| [Beat grids and sections](docs/analyze.md) | Beat grids that follow the music, as tags Mixxx imports, and section cues from Apple Music's lyrics on hotcues 9 and up in Mixxx's library |
 | [MCP server](docs/mcp.md) | Running bejeweled as a server for an agent, and the tools it offers |
 
 ## Colours

@@ -468,6 +468,13 @@ def follow(grid: Grid, beats: np.ndarray, duration: float) -> Grid | None:
         return None
     # The model's own pieces are where the tempo changes at once, keep them as markers
     breaks = set(np.searchsorted(wanted, grid.beats).tolist())
+    return _lay_out(wanted, at, begin, end, breaks, grid, model=grid)
+
+
+def _lay_out(wanted, at, begin, end, breaks, like: Grid, model: Grid | None,
+             factor: float = 1, main: float | None = None) -> Grid:
+    """A grid with a marker wherever the beat times `at` stop running in a straight
+    line, from `begin` to `end`, and always at `breaks`."""
     nodes = [begin]
     while nodes[-1] < end:
         a = nodes[-1]
@@ -482,9 +489,43 @@ def follow(grid: Grid, beats: np.ndarray, duration: float) -> Grid | None:
     nodes = np.array(nodes)
     tempos = 60 * np.diff(wanted[nodes]) / np.diff(at[nodes])
     tempos = np.r_[tempos, tempos[-1]]
-    main = weighted_median(tempos[:-1], np.diff(at[nodes]))
-    return Grid(main, float(at[begin]), grid.beats_per_bar, grid.changes,
-                pieces=(at[nodes], wanted[nodes], tempos), model=grid)
+    if main is None:
+        main = weighted_median(tempos[:-1], np.diff(at[nodes]))
+    changes = [{**change, "bpm": round(change["bpm"] * factor, 3)} for change in like.changes]
+    return Grid(main, float(at[begin]), like.beats_per_bar, changes,
+                pieces=(at[nodes], wanted[nodes], tempos), model=model)
+
+
+def from_markers(markers: list[tuple[float, int | None]], bpm: float, beats_per_bar: int = 4) -> Grid:
+    """The grid a list of Serato beat markers describes."""
+    times = np.array([t for t, _ in markers], dtype=float)
+    beats = np.r_[0, np.cumsum([n for _, n in markers[:-1]])].astype(float)
+    tempos = np.r_[60 * np.diff(beats) / np.diff(times), bpm] if len(times) > 1 else np.array([bpm])
+    main = weighted_median(tempos[:-1], np.diff(times)) if len(times) > 1 else bpm
+    return Grid(float(main), float(times[0]), beats_per_bar, pieces=(times, beats, tempos))
+
+
+def rescale(grid: Grid, factor: float, duration: float) -> Grid:
+    """The grid counted at double or half its tempo, with the same downbeats.
+
+    Doubling puts a beat exactly halfway between each two, and halving keeps every
+    other beat from beat zero, so the grid is as tight as before. Beat This counts
+    half-time hip-hop at its slow pulse, Ni**as In Paris at 70, where a DJ counts 140.
+    """
+    if factor not in (2, 0.5):
+        raise ValueError("a grid is doubled or halved")
+    first = math.floor(grid.beat_at(0.0) * factor) - grid.beats_per_bar
+    last = math.ceil(grid.beat_at(duration) * factor) + 1
+    wanted = np.arange(first, last + 1)
+    at = grid.time_at(wanted / factor)
+    bars = np.flatnonzero((wanted % grid.beats_per_bar == 0) & (at >= 0))
+    inside = np.flatnonzero(at <= duration)
+    begin, end = int(bars[0]), int(max(inside[-1], bars[0] + 1))
+    # The grid's own markers stay markers where they fall on a beat of the new count
+    scaled = grid.beats * factor
+    breaks = set(np.searchsorted(wanted, scaled[scaled == np.round(scaled)]).tolist())
+    model = rescale(grid.model, factor, duration) if grid.model is not None else None
+    return _lay_out(wanted, at, begin, end, breaks, grid, model, factor, main=grid.bpm * factor)
 
 
 # ------------------------------------------------------------------------- fitting

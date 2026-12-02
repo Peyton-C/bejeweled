@@ -237,13 +237,33 @@ def test_sections_merge_snap_to_bars_and_gain_an_intro():
     assert cues[3].color == sec.COLORS["Chorus"]
 
 
-def test_past_eight_the_build_ups_go_first():
+def test_phrases_keep_every_block_lettered_within_its_section():
+    parts = [sec.Section(p, t) for p, t in [("Verse", 5.6), ("Verse", 12.8), ("Verse", 20.0),
+                                            ("Refrain", 30.6), ("Chorus", 45.1), ("Chorus", 51.9),
+                                            ("Verse", 73.2), ("Chorus", 105.7)]]
+    assert [c.label for c in sec.to_cues(parts)] == [
+        "Verse 1", "Refrain", "Chorus 1", "Verse 2", "Chorus 2"]
+    labels = [c.label for c in sec.to_cues(parts, phrases=True)]
+    assert labels == ["Verse 1a", "Verse 1b", "Verse 1c", "Refrain", "Chorus 1a", "Chorus 1b",
+                      "Verse 2", "Chorus 2"]
+    assert all(sec.is_section_label(label) for label in labels)
+
+
+def test_past_the_limit_the_build_ups_go_first():
     cues = [sec.SectionCue(f"{p} {i}", i, "#000000", p) for i, p in enumerate(
         ["Intro", "Verse", "PreChorus", "Chorus", "Verse", "PreChorus", "Chorus", "Bridge",
          "Chorus", "Outro"])]
-    kept, dropped = sec.fit(cues)
+    kept, dropped = sec.fit(cues, 8)
     assert len(kept) == 8 and dropped == ["PreChorus 5", "PreChorus 2"]
     assert [c.part for c in kept][-1] == "Outro"
+
+
+def test_every_section_label_is_recognised_again():
+    parts = [sec.Section(p, i * 10.0) for i, p in enumerate(
+        ["Intro", "Verse", "PreChorus", "Chorus", "Verse", "Interlude", None, "Outro"])]
+    labels = [c.label for c in sec.to_cues(parts)]
+    assert "Section" in labels and all(sec.is_section_label(label) for label in labels)
+    assert not sec.is_section_label("Drop") and not sec.is_section_label("my verse")
 
 
 # ------------------------------------------------------------------------- mixxx
@@ -302,25 +322,82 @@ def library(tmp_path, monkeypatch):
 CUES = [sec.SectionCue("Intro", 0.5, "#0044FF", "Intro"), sec.SectionCue("Verse", 10, "#32BE44", "Verse")]
 
 
-def test_a_track_gets_its_grid_and_cues(library):
+def _cues(lib):
+    db = sqlite3.connect(lib.database)
+    return db.execute("SELECT hotcue, label FROM cues ORDER BY hotcue").fetchall()
+
+
+def test_section_cues_go_on_hotcue_9_and_up(library):
     lib, track = library
     done = lib.write(track, beatgrid.Grid(128.0, 0.5), 60, CUES)
-    assert done == {"in_library": True, "grid": True, "cues": 2, "kept_cues": 0}
+    assert done["grid"] and done["cues"] == 2
     db = sqlite3.connect(lib.database)
     assert db.execute("SELECT bpm, bpm_lock, beats_version FROM library").fetchone() == (128.0, 1, "BeatGrid-2.0")
     assert db.execute("SELECT position, hotcue, label, color FROM cues ORDER BY hotcue").fetchall() == [
-        (2 * 22050, 0, "Intro", 0x0044FF), (2 * 441000, 1, "Verse", 0x32BE44)]
+        (2 * 22050, 8, "Intro", 0x0044FF), (2 * 441000, 9, "Verse", 0x32BE44)]
 
 
-def test_hotcues_a_track_has_are_kept_unless_replaced(library):
+def test_hotcues_1_to_8_are_never_touched(library):
     lib, track = library
     db = sqlite3.connect(lib.database)
     db.execute("INSERT INTO cues (track_id, type, position, hotcue, label) VALUES (3, 1, 100, 0, 'mine')")
     db.commit()
-    assert lib.write(track, None, 60, CUES)["kept_cues"] == 1
-    assert db.execute("SELECT label FROM cues").fetchall() == [("mine",)]
     lib.write(track, None, 60, CUES, replace_cues=True)
-    assert [r[0] for r in db.execute("SELECT label FROM cues ORDER BY hotcue")] == ["Intro", "Verse"]
+    assert _cues(lib) == [(0, "mine"), (8, "Intro"), (9, "Verse")]
+
+
+def test_section_cues_are_replaced_and_other_cues_on_9_up_kept(library):
+    lib, track = library
+    lib.write(track, None, 60, CUES)
+    lib.write(track, None, 60, CUES[:1])
+    assert _cues(lib) == [(8, "Intro")]
+    db = sqlite3.connect(lib.database)
+    db.execute("INSERT INTO cues (track_id, type, position, hotcue, label) VALUES (3, 1, 100, 20, 'drop')")
+    db.commit()
+    assert lib.write(track, None, 60, CUES)["kept_cues"] == 1
+    assert _cues(lib) == [(8, "Intro"), (20, "drop")]
+    lib.write(track, None, 60, CUES, replace_cues=True)
+    assert _cues(lib) == [(8, "Intro"), (9, "Verse")]
+
+
+def test_section_cues_an_earlier_version_put_on_1_to_8_come_off(library):
+    lib, track = library
+    db = sqlite3.connect(lib.database)
+    db.executemany("INSERT INTO cues (track_id, type, position, hotcue, label) VALUES (3, 1, ?, ?, ?)",
+                   [(2 * 22050, 0, "Intro"), (2 * 441000 + 50000, 1, "Verse"), (2 * 441000, 2, "Chorus")])
+    db.commit()
+    assert lib.write(track, None, 60, CUES)["moved"] == 1
+    # The Verse is elsewhere and the Chorus is not one of these, so they are someone's
+    assert _cues(lib) == [(1, "Verse"), (2, "Chorus"), (8, "Intro"), (9, "Verse")]
+
+
+def test_a_locked_grid_is_kept_unless_bejeweled_wrote_it(library):
+    lib, track = library
+    old = beatgrid.Grid(120.0, 0.5)
+    lib.write(track, old, 60)
+    new = beatgrid.Grid(121.0, 0.6)
+    # Locked by the first write, and not recognised without the grid it came from
+    assert lib.write(track, new, 60)["locked"]
+    assert lib.write(track, new, 60, ours=[old.beat_times(60)])["grid"]
+    db = sqlite3.connect(lib.database)
+    assert db.execute("SELECT bpm FROM library").fetchone() == (121.0,)
+    assert lib.write(track, old, 60, replace_grid=True)["grid"]
+
+
+def test_a_lock_with_no_grid_gets_one(library):
+    lib, track = library
+    db = sqlite3.connect(lib.database)
+    db.execute("UPDATE library SET bpm_lock = 1, bpm = 0")
+    db.commit()
+    assert lib.write(track, beatgrid.Grid(120.0, 0.5), 60)["grid"]
+
+
+def test_grids_match_both_ways_round():
+    slow = beatgrid.Grid(70.0, 0.5).beat_times(60)
+    fast = beatgrid.Grid(140.0, 0.5).beat_times(60)
+    assert mixxx.same_beats(slow, slow + 0.001)
+    assert not mixxx.same_beats(slow, fast) and not mixxx.same_beats(fast, slow)
+    assert not mixxx.same_beats(slow, slow + 0.02)
 
 
 def test_a_file_not_in_the_library_is_left_to_the_tags(library, tmp_path):
@@ -335,6 +412,19 @@ def test_nothing_is_written_while_mixxx_is_open(library, monkeypatch):
     monkeypatch.setattr(mixxx, "is_running", lambda: True)
     with pytest.raises(mixxx.MixxxError):
         lib.write(track, beatgrid.Grid(120, 0), 60, CUES)
+
+
+def test_doubling_puts_a_beat_halfway_and_keeps_the_downbeats():
+    grid = beatgrid.Grid(70.0, 0.5, 4, [{"time": 30.5, "bpm": 75.0, "bar": True}])
+    doubled = beatgrid.rescale(grid, 2, 60)
+    assert doubled.bpm == pytest.approx(140, abs=0.01)
+    beats = grid.beat_times(60)
+    assert np.abs(doubled.time_at(np.round(doubled.beat_at(beats))) - beats).max() < 0.001
+    halfway = (beats[:-1] + beats[1:]) / 2
+    assert np.abs(doubled.beat_at(halfway) - np.round(doubled.beat_at(halfway))).max() < 0.002
+    assert set(np.round(doubled.beat_at(grid.bar_lines(60))).astype(int) % 4) == {0}
+    halved = beatgrid.rescale(doubled, 0.5, 60)
+    assert np.abs(halved.beat_times(60) - beats[beats >= halved.beat_times(60)[0] - 1e-6][:len(halved.beat_times(60))]).max() < 0.002
 
 
 # ----------------------------------------------------------------------- the job
@@ -358,29 +448,40 @@ def song(ffmpeg, tmp_path):
     return str(path)
 
 
-def test_analyze_writes_the_grid_cues_and_bpm(song, tmp_path, monkeypatch):
+def test_analyze_writes_the_grid_and_takes_sections_out_of_the_file(song, tmp_path, monkeypatch):
     found = beatgrid.Analysis(beatgrid.Grid(120, 0.5), np.array([]), np.array([]), 10, True)
     monkeypatch.setattr(beatgrid, "analyze", lambda *a, **k: found)
     folder = tmp_path / "Lyrics"
     folder.mkdir()
     _lyrics(folder, "x.json", "Britney Spears", "Toxic", 10.0, [("Verse", 2.4), ("Chorus", 6.6)])
     cfg = {"lyrics": {"folder": str(folder)}}
+    # As an earlier version left it: its section cues, and one set in Serato
+    ni_stem.inject_itunes_tags(song, mean=serato.MEAN, freeform={serato.MARKERS2: serato.markers2(
+        [serato.Cue(0, 2.5, "Verse"), serato.Cue(1, 4.0, "my cue")])})
 
     result = jobs.analyze_file(song, cfg)
     assert [(c.label, c.start) for c in result.cues] == [("Intro", 0.5), ("Verse", 2.5), ("Chorus", 6.5)]
     tags = ni_stem.read_freeform(song, serato.MEAN)
     assert serato.read_beatgrid(tags["beatgrid"]) == ([(0.5, None)], 120.0)
     cues, locked = serato.read_markers2(tags["markersv2"])
-    assert [c.label for c in cues] == ["Intro", "Verse", "Chorus"] and locked
+    assert [c.label for c in cues] == ["my cue"] and locked
     assert ni_stem.read_freeform(song)["BPM"] == "120"
 
-    # Again, and without lyrics: one of each tag, and the cues it had stay
+    # Again: one of each tag, and the grids bejeweled wrote are remembered
+    found.grid = beatgrid.Grid(121, 0.5)
     jobs.analyze_file(song, {})
     with open(song, "rb") as f:
         data = f.read()
     assert data.count(b"markersv2") == 1 and data.count(b"beatgrid") == 1
-    assert [c.label for c in serato.read_markers2(ni_stem.read_freeform(song, serato.MEAN)["markersv2"])[0]] \
-        == ["Intro", "Verse", "Chorus"]
+    assert len(ni_stem.read_freeform(song, jobs.BEJEWELED_MEAN)[jobs.GRIDS_TAG].split()) == 2
+
+
+def test_analyze_doubles_the_grid(song, monkeypatch):
+    found = beatgrid.Analysis(beatgrid.Grid(70, 0.5), np.array([]), np.array([]), 10, True)
+    monkeypatch.setattr(beatgrid, "analyze", lambda *a, **k: found)
+    result = jobs.analyze_file(song, {}, tempo=2)
+    assert result.grid.bpm == pytest.approx(140)
+    assert ni_stem.read_freeform(song)["BPM"] == "140"
 
 
 def test_analyze_only_takes_mp4s(tmp_path):
