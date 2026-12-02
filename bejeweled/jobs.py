@@ -88,6 +88,7 @@ class Analyzed:
     downbeat_found: bool = False
     off_grid: list = field(default_factory=list)
     grid_error: str | None = None
+    grid_source: str = "mix"
     lyrics: str | None = None
     lyrics_error: str | None = None
     cues: list = field(default_factory=list)
@@ -149,6 +150,7 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
             found = beatgrid.analyze(path, ffmpeg, device or cfg.get("analyze", {}).get("device", "cpu"))
             result.grid, result.downbeat_found = found.grid, found.downbeat_found
             result.off_grid = found.off_grid
+            result.grid_source = found.source
         except beatgrid.GridError as e:
             if "Beat This" in str(e):
                 raise

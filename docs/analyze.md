@@ -11,9 +11,13 @@ bejeweled festival rip "Kill Bill" --analyze
 The grid needs Beat This, which brings PyTorch, so it is an extra and not installed with bejeweled. `rip`, `separate`, `combine` and `convert` take `--analyze` to analyse what they write, or set `on_write = true` under `[analyze]` to always do it.
 
 ## Beat grid
-bejeweled tracks the beats in the mixdown with Beat This and fits them to one tempo from the first bar line, with a tempo change wherever a passage holds a steady tempo of its own, such as the outro of bad guy. The BPM tag is updated to match.
+bejeweled tracks the beats in the mixdown with Beat This and fits them to one tempo from the first bar line, with a tempo change wherever a passage jumps to a steady tempo of its own, such as the outro of bad guy. The BPM tag is updated to match.
 
-Where the tracked beats leave the grid without settling on a tempo, bejeweled prints the stretch as off the grid. Check those by ear. Beat This hears no steady pulse in a rubato ending or a beatless breakdown, and the grid there carries the tempo on either side through it.
+In a stem file bejeweled also tracks the song without its vocal, and keeps that grid where it fits the beats clearly better and counts the same tempo. A voice can pull Beat This off the pulse of a sparse song, such as a ballad of piano and voice. bejeweled says when it used it.
+
+Where the music drifts or slows instead, a band playing without a click, or an outro slowing to a stop as Good Luck, Babe!'s does, the grid follows it, with a marker wherever the tempo moves. bejeweled prints where it follows. A song that holds its tempo keeps a single one, which is what sync works best with. Through a stretch the grid follows, Mixxx's BPM display moves, and sync moves with it.
+
+Where the tracked beats leave the grid and there is no pulse to follow, bejeweled prints the stretch as off the grid. Check those by ear. Beat This hears no steady pulse in a beatless breakdown or a vocoder outro, and the grid there carries the tempo on either side through it.
 
 Mixxx draws every bar as four beats. A song in another meter keeps its beats, but its bar lines will be wrong, and bejeweled says so.
 
@@ -61,9 +65,9 @@ The grid and cues are Serato's tags, in iTunes freeform atoms named `com.serato.
 
 | Tag | Holds |
 | --- | --- |
-| `beatgrid` | A marker where each tempo starts with the number of beats until the next, and the tempo after the last |
+| `beatgrid` | A marker wherever the tempo moves, with the number of beats until the next, and the tempo after the last |
 | `markersv2` | Up to eight hotcues with their label and colour, and the BPM lock |
 
 When bejeweled rewrites `markersv2` it keeps the track colour, loops and anything else already in it, and replaces only the cues and the lock.
 
-In Mixxx's library, a grid at one tempo is a `BeatGrid-2.0`, a first beat and a BPM, and one with tempo changes is a `BeatMap-1.0` listing every beat.
+In Mixxx's library, a grid at one tempo is a `BeatGrid-2.0`, a first beat and a BPM, and any other is a `BeatMap-1.0` listing every beat.

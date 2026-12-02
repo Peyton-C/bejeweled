@@ -689,10 +689,14 @@ def _report_analysis(result, sections: bool = True) -> None:
     grid = result.grid
     if grid is not None:
         line = f"  grid {grid.bpm:.2f} BPM from {grid.beat_zero:.3f}s"
+        if result.grid_source != "mix":
+            line += f", from the {result.grid_source}"
         if grid.changes:
             line += ", then " + ", ".join(f"{c['bpm']:.2f} at {_clock(c['time'])}"
                                          for c in grid.changes)
         print(line)
+        for start, end, first, last in grid.moving():
+            print(f"  follows the music {_clock(start)}-{_clock(end)}, {first:.1f} to {last:.1f} BPM")
         if not result.downbeat_found:
             print("  no downbeat heard, check bar one")
         if grid.beats_per_bar != 4:

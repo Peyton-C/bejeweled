@@ -117,6 +117,86 @@ def test_a_passage_at_another_tempo_becomes_a_change():
     assert np.abs(grid.beat_at(beats) - np.round(grid.beat_at(beats))).max() < 0.02
 
 
+def _ramp(steady_bpm, steady_beats, end_bpm, ramp_beats, start=0.5):
+    """A steady stretch, then the tempo sliding evenly down to end_bpm."""
+    tempos = np.r_[np.full(steady_beats, steady_bpm), np.linspace(steady_bpm, end_bpm, ramp_beats)]
+    return start + np.r_[0, np.cumsum(60 / tempos[:-1])]
+
+
+def _jitter(beats, seed=1):
+    """Beat This's 20 ms frames, and a little wander besides."""
+    noise = np.random.default_rng(seed).normal(0, 0.004, len(beats))
+    return np.round((beats + noise) / 0.02) * 0.02
+
+
+def test_a_slowing_outro_is_followed_to_its_end():
+    # Good Luck, Babe!'s outro, 117 down to 81 over about 30 beats
+    beats = _jitter(_ramp(117, 360, 81, 32))
+    found = beatgrid.fit(beats, beats[::4], beats[-1] + 1)
+    grid = found.grid
+    assert grid.varies
+    assert grid.bpm == pytest.approx(117, abs=0.2)
+    error = np.abs(beats - grid.time_at(np.round(grid.beat_at(beats))))
+    assert np.median(error) < 0.010 and error.max() < 0.040
+    stretch = grid.moving()[-1]
+    assert stretch[2] > stretch[3] and stretch[3] < 90
+    # Markers move forward, a beat or more apart, so Serato and Mixxx take them
+    markers = grid.markers()
+    assert all(n >= 1 for _, n in markers[:-1])
+    assert all(b[0] > a[0] for a, b in zip(markers, markers[1:]))
+
+
+def test_a_drifting_band_is_followed():
+    # A live band wandering between 116 and 118
+    tempos = 117 + np.sin(np.arange(400) / 60)
+    beats = _jitter(0.5 + np.r_[0, np.cumsum(60 / tempos[:-1])])
+    grid = beatgrid.fit(beats, beats[::4], beats[-1] + 1).grid
+    assert grid.varies
+    error = np.abs(beats - grid.time_at(np.round(grid.beat_at(beats))))
+    assert np.median(error) < 0.010
+
+
+def test_a_steady_song_with_a_wandering_tracker_keeps_one_tempo():
+    beats = _jitter(_beats([(135, 450)]))
+    # Beat This wandering for a few beats, as it does on 3
+    beats[200:205] -= np.array([0.02, 0.04, 0.04, 0.04, 0.02])
+    grid = beatgrid.fit(beats, beats[::4], beats[-1] + 1).grid
+    assert not grid.varies and len(grid.markers()) == 1
+
+
+def test_a_lost_pulse_is_not_followed():
+    rng = np.random.default_rng(3)
+    steady = _beats([(87, 300)])
+    # Beats far too often and at random, as in Runaway's vocoder outro
+    lost = np.sort(steady[-1] + rng.uniform(0.3, 60, 200))
+    beats = np.r_[steady, lost]
+    found = beatgrid.fit(beats, steady[::4], beats[-1] + 1)
+    assert found.grid.bpm == pytest.approx(87, abs=0.05)
+    numbers = beatgrid.number_beats(found.grid, beats)
+    assert np.isnan(numbers[300:]).mean() > 0.5
+    assert found.off_grid and found.off_grid[-1][1] > steady[-1]
+
+
+def test_the_grid_that_fits_its_beats_better_is_kept():
+    steady = _beats([(70, 200)])
+    clean = beatgrid.fit(steady, steady[::4], steady[-1] + 1)
+    # The same song with a stretch where the tracker lost the pulse, as a voice can
+    # pull it off a piano
+    lost = steady.copy()
+    lost[60:120] += np.random.default_rng(2).uniform(0.15, 0.35, 60) * 60 / 70
+    rough = beatgrid.fit(np.sort(lost), steady[::4], steady[-1] + 1)
+    assert rough.off_grid
+    assert beatgrid._better(clean, rough) and not beatgrid._better(rough, clean)
+
+
+def test_a_grid_at_another_count_never_replaces_the_mix():
+    slow = _beats([(70, 200)])
+    fast = _beats([(140, 400)])
+    mix = beatgrid.fit(slow, slow[::4], slow[-1] + 1)
+    mix.off_grid = [(10.0, 60.0)]
+    assert not beatgrid._better(beatgrid.fit(fast, fast[::4], fast[-1] + 1), mix)
+
+
 def test_too_few_beats_is_no_grid():
     with pytest.raises(beatgrid.GridError):
         beatgrid.fit(np.array([0.5, 1.0, 1.5]), np.array([]), 2)

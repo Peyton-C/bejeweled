@@ -47,10 +47,22 @@ class Grid:
     beat_zero: float
     beats_per_bar: int = 4
     changes: list = field(default_factory=list)
+    # (times, beats, tempos) for a grid that follows the music, see `follow`, and the
+    # fitted grid it follows from
+    pieces: tuple | None = field(default=None, repr=False)
+    model: "Grid | None" = field(default=None, repr=False)
+
+    @property
+    def varies(self) -> bool:
+        """Whether the grid follows the music rather than holding a tempo between changes."""
+        return self.pieces is not None
 
     def __post_init__(self):
         if not self.bpm > 0:
             raise ValueError("BPM must be positive")
+        if self.pieces is not None:
+            self.times, self.beats, self.tempos = (np.asarray(a, dtype=float) for a in self.pieces)
+            return
         self.changes = sorted(self.changes, key=lambda change: change["time"])
         times, beats, tempos = [self.beat_zero], [0], [self.bpm]
         for change in self.changes:
@@ -76,6 +88,31 @@ class Grid:
         self.times = np.array(times, dtype=float)
         self.beats = np.array(beats, dtype=float)
         self.tempos = np.array(tempos, dtype=float)
+
+    def moving(self, share: float = 0.015) -> list[tuple[float, float, float, float]]:
+        """Stretches where a following grid moves away from the tempo it was fitted
+        with by more than `share`, as (start, end, first tempo, last tempo).
+
+        A piece across one of the fitted grid's own tempo changes is that change, not
+        the grid following the music, and is left out.
+        """
+        if not self.varies or self.model is None:
+            return []
+        model = self.model
+        stretches = []
+        for i in range(len(self.times) - 1):
+            start, end = float(self.times[i]), float(self.times[i + 1])
+            first, last = (np.searchsorted(model.beats, self.beats[i:i + 2], side="right") - 1)
+            if first != last or not first >= 0:
+                continue
+            if abs(self.tempos[i] / model.tempos[first] - 1) <= share:
+                continue
+            # One stretch while the tempo keeps moving, through short steadier moments
+            if stretches and start - stretches[-1][1] < 2 * self.beats_per_bar * 60 / self.bpm:
+                stretches[-1] = (stretches[-1][0], end, stretches[-1][2], float(self.tempos[i]))
+            else:
+                stretches.append((start, end, float(self.tempos[i]), float(self.tempos[i])))
+        return stretches
 
     def beat_at(self, seconds):
         """Fractional song beat at recording seconds. Takes a number or an array."""
@@ -121,6 +158,8 @@ class Analysis:
     # Whether beat zero is a downbeat Beat This heard, rather than a guess at the phase
     downbeat_found: bool
     off_grid: list = field(default_factory=list)
+    # What was tracked: the mix, or the mix without vocals
+    source: str = "mix"
 
 
 # ------------------------------------------------------------------------ tracking
@@ -136,11 +175,17 @@ def _tracker(device: str):
     return Audio2Beats(checkpoint_path="final0", device=device)
 
 
-def decode(path: str, ffmpeg: str | None = None) -> np.ndarray:
-    """The file's first audio track, which in a stem file is the mixdown, as mono floats."""
+def decode(path: str, ffmpeg: str | None = None, without_vocals: bool = False) -> np.ndarray:
+    """The file's mixdown as mono floats, or with `without_vocals` its drums, bass and
+    other summed, for a stem file in NI's order."""
     ffmpeg = ff.find_ffmpeg(ffmpeg)
+    if without_vocals:
+        route = ["-filter_complex", "[0:a:1][0:a:2][0:a:3]amix=inputs=3:normalize=0[o]",
+                 "-map", "[o]"]
+    else:
+        route = ["-map", "0:a:0"]
     done = subprocess.run(
-        [ffmpeg, "-v", "error", "-i", path, "-map", "0:a:0", "-ac", "1", "-ar", str(RATE),
+        [ffmpeg, "-v", "error", "-i", path, *route, "-ac", "1", "-ar", str(RATE),
          "-f", "f32le", "-"], capture_output=True)
     if done.returncode != 0:
         raise ff.FFmpegError(done.stderr.decode(errors="replace").strip() or f"could not read {path}")
@@ -160,12 +205,50 @@ def track(audio: np.ndarray, device: str = "cpu") -> tuple[np.ndarray, np.ndarra
 
 
 def analyze(path: str, ffmpeg: str | None = None, device: str = "cpu") -> Analysis:
-    """Track the mixdown and fit a grid to it, tempo changes included."""
-    # The full mix, which is what Beat This was trained on. The drum stem misses songs
-    # carried by other parts, such as Royals.
+    """Track the mixdown and fit a grid to it, tempo changes included.
+
+    A stem file is tracked a second time without its vocal, and the grid its beats fit
+    better is kept. The mix is what Beat This was trained on, and the drum stem alone
+    misses songs carried by other parts, such as Royals. But a voice can pull it off
+    the pulse where little else plays: on Kaleidoscope, piano, strings and Chappell
+    Roan, it counted half the song at double time with the grid 200 to 340 ms out,
+    and without the vocal held 65 to 69 BPM throughout, within 14 ms.
+    """
+    ffmpeg = ff.find_ffmpeg(ffmpeg)
     audio = decode(path, ffmpeg)
-    beats, downbeats = track(audio, device)
-    return fit(beats, downbeats, len(audio) / RATE)
+    duration = len(audio) / RATE
+    found = fit(*track(audio, device), duration)
+    streams = [s for s in ff.probe(ffmpeg, path).get("streams", []) if s.get("codec_type") == "audio"]
+    if len(streams) < 5:
+        return found
+    try:
+        other = fit(*track(decode(path, ffmpeg, without_vocals=True), device), duration)
+    except GridError:
+        return found
+    other.source = "mix without vocals"
+    return other if _better(other, found) else found
+
+
+def _misfit(found: "Analysis") -> tuple[float, float]:
+    """Seconds off the grid, then the median distance of tracked beats from it."""
+    grid, beats = found.grid, found.beats
+    error = np.abs(beats - grid.time_at(np.round(grid.beat_at(beats))))
+    return sum(end - start for start, end in found.off_grid), float(np.median(error))
+
+
+def _better(candidate: "Analysis", current: "Analysis") -> bool:
+    """Whether a grid from other audio fits its beats clearly better than the mix's.
+
+    Only at the same count: a grid at double or half the mix's tempo is another
+    reading of the song, not a better one, so the mix's stands.
+    """
+    if abs(math.log(candidate.grid.bpm / current.grid.bpm)) > math.log(1.1):
+        return False
+    off, error = _misfit(candidate)
+    current_off, current_error = _misfit(current)
+    if abs(off - current_off) > 1:
+        return off < current_off
+    return error < current_error - 0.002
 
 
 def fit(beats: np.ndarray, downbeats: np.ndarray, duration: float) -> Analysis:
@@ -175,7 +258,233 @@ def fit(beats: np.ndarray, downbeats: np.ndarray, duration: float) -> Analysis:
         raise GridError(str(e)) from e
     changes = tempo_changes(beats, downbeats, bpm, beat_zero, beats_per_bar)
     grid = Grid(bpm, beat_zero, beats_per_bar, changes)
+    grid = follow(grid, beats, duration) or grid
     return Analysis(grid, beats, downbeats, duration, found, off_grid(beats, grid))
+
+
+# ----------------------------------------------------------------------- following
+
+# The grid follows the music around anywhere the tracked beats sit further than this
+# from the fitted one, smoothed over WIDE_BEATS either side. Beat This
+# wanders 20 to 50 ms for a few beats at a time even on songs made to a click, mostly
+# as they end: smoothed, that peaked at 21 ms on Royals and 20 ms on 3, and under 16 ms
+# inside any steady song measured. Good Luck, Babe! drifts between 116 and 117 BPM and
+# sat 160 ms off one tempo in its first minute, and THE GREATEST's ending 170 ms.
+FOLLOW_TOLERANCE = 0.025
+WIDE_BEATS = 16
+# Beats over which the grid moves between the fitted tempo and following
+EASE_BEATS = 4
+# Beats either side that shape the grid where it follows
+SMOOTH_BEATS = 8
+# How closely the markers of a following grid keep to the smoothed beats
+MARKER_TOLERANCE = 0.005
+# How far, in beats, a tracked beat may sit from where the drift so far puts it and
+# still be counted. Further is a stray, such as a beat heard halfway between two.
+LOCK = 0.3
+# Beats in a row on the fitted grid that it takes to trust their numbers
+ANCHOR_RUN = 4
+# A stretch off the fitted grid is followed only where it counts at least this share of
+# its tracked beats. Runaway's vocoder outro, where Beat This hears no steady pulse,
+# counts well under half.
+FOLLOW_SHARE = 0.75
+
+
+def _walk(position, numbers, order, direction, seed):
+    """Number beats in `order` where the trend of the drift before them predicts.
+
+    `seed` is the (number, drift) of beats already numbered behind the walk. Returns
+    the beats counted, and the drift the trend predicts one step past the last.
+    """
+    recent = list(seed)
+    counted = []
+
+    def predict(at):
+        if len(recent) >= 3:
+            ns, ds = zip(*recent[-8:])
+            slope, intercept = np.polyfit(ns, ds, 1)
+            return slope * (at - recent[-1][1]) + intercept
+        return recent[-1][1] if recent else 0.0
+
+    for i in order:
+        drift = predict(position[i])
+        number = round(position[i] - drift)
+        if abs(position[i] - drift - number) > LOCK:
+            continue
+        if recent and (number - recent[-1][0]) * direction <= 0:
+            continue
+        numbers[i] = number
+        recent.append((number, position[i] - number))
+        counted.append(i)
+    return counted, predict
+
+
+def number_beats(grid: Grid, beats: np.ndarray) -> np.ndarray:
+    """The grid's beat number for each tracked beat, or NaN for a stray.
+
+    A beat on the fitted grid takes its number from it. Off the grid, rounding fails
+    once the music has drifted half a beat, and the outro of Good Luck, Babe! slows
+    until it is six beats behind, so the drift is followed from the beats on the grid
+    either side. A stretch between two such beats must come back to the second, or a
+    whole number of beats from it, or it is the tracker losing the pulse and is left
+    uncounted.
+    """
+    position = grid.beat_at(beats)
+    numbers = np.full(len(beats), np.nan)
+    if not len(beats):
+        return numbers
+    tempo = grid.tempos[np.maximum(np.searchsorted(grid.times, beats, side="right") - 1, 0)]
+    anchored = np.abs(position - np.round(position)) * 60 / tempo < GRID_TOLERANCE
+    # Only runs of beats on the grid, one after another. Drifting through a whole beat,
+    # a lone beat lands on the grid with the wrong number.
+    rounded = np.round(position)
+    starts = np.flatnonzero(np.diff(np.r_[0, anchored, 0]) == 1)
+    stops = np.flatnonzero(np.diff(np.r_[0, anchored, 0]) == -1)
+    for first, stop in zip(starts, stops):
+        if len(np.unique(rounded[first:stop])) < ANCHOR_RUN:
+            anchored[first:stop] = False
+    numbers[anchored] = rounded[anchored]
+    # A number heard twice keeps the closer beat
+    for number in np.unique(numbers[anchored]):
+        same = np.flatnonzero(numbers == number)
+        if len(same) > 1:
+            keep = same[np.argmin(np.abs(position[same] - number))]
+            numbers[same[same != keep]] = np.nan
+
+    edges = np.flatnonzero(np.diff(np.r_[0, ~anchored, 0]))
+    for first, stop in edges.reshape(-1, 2):
+        run = list(range(first, stop))
+        before = [i for i in range(first - 1, -1, -1) if not np.isnan(numbers[i])][:8][::-1]
+        after = [i for i in range(stop, len(beats)) if not np.isnan(numbers[i])][:8]
+        trial = numbers.copy()
+        shift = 0
+        if before:
+            seed = [(trial[i], position[i] - trial[i]) for i in before]
+            counted, predict = _walk(position, trial, run, 1, seed)
+            if after:
+                # The walk should come back to the beats on the grid after it. A whole
+                # number of beats away, the music drifted that far and met the grid
+                # again a beat on, as Superstition does, so the beats after are
+                # renumbered. Anywhere between, the count went astray.
+                miss = predict(position[after[0]]) - (position[after[0]] - trial[after[0]])
+                if abs(miss - round(miss)) > LOCK:
+                    continue
+                shift = round(miss)
+        elif after:
+            seed = [(trial[i], position[i] - trial[i]) for i in after[::-1]]
+            counted, _ = _walk(position, trial, run[::-1], -1, seed)
+        else:
+            continue
+        if len(counted) < FOLLOW_SHARE * len(run):
+            continue
+        numbers[run] = trial[run]
+        if shift:
+            numbers[stop:] -= shift
+    # A beat numbered out of order is a stray the walks disagreed on
+    kept = np.flatnonzero(~np.isnan(numbers))
+    order = numbers[kept]
+    bad = np.r_[False, np.diff(order) <= 0]
+    numbers[kept[bad]] = np.nan
+    return numbers
+
+
+def _smooth(numbers, residuals, pieces, wanted, wanted_pieces, half, degree):
+    """Residuals at each wanted beat number, by local fits over the tracked ones.
+
+    Fits stay within one piece of the fitted grid, so a tempo change stays sharp. A
+    quadratic follows a slowing tempo without lagging behind it where a line would cut
+    the curve, but swings where the window is one-sided, so a line is used there.
+    """
+    out = np.full(len(wanted), np.nan)
+    for k, n in enumerate(wanted):
+        # Past the tracked beats a one-sided line only extrapolates the last few
+        if not numbers.min() <= n <= numbers.max():
+            continue
+        near = (np.abs(numbers - n) <= half) & (pieces == wanted_pieces[k])
+        if near.sum() < 4:
+            continue
+        x, y = numbers[near] - n, residuals[near]
+        weights = (1 - (np.abs(x) / (half + 1)) ** 3) ** 3
+        both_sides = (x < 0).sum() >= 2 and (x > 0).sum() >= 2
+        out[k] = np.polyval(np.polyfit(x, y, degree if both_sides else 1, w=np.sqrt(weights)), 0)
+    known = ~np.isnan(out)
+    if not known.any():
+        return np.zeros(len(wanted))
+    # Where nothing was tracked, a pause or the ends, join the nearest smoothed beats
+    return np.interp(wanted, wanted[known], out[known])
+
+
+def follow(grid: Grid, beats: np.ndarray, duration: float) -> Grid | None:
+    """A grid that follows the music where the fitted one drifts from it, or None when
+    the fitted one already keeps to it.
+
+    The fitted grid stays the model: its beat numbers, bar lines and tempo changes are
+    kept, and only the time of each beat moves, by the tracked beats' smoothed distance
+    from it. The result is laid out as a marker wherever the tempo moves, so a steady
+    stretch is still one marker.
+    """
+    numbers = number_beats(grid, beats)
+    tracked = ~np.isnan(numbers)
+    if tracked.sum() < 8:
+        return None
+    numbers, times = numbers[tracked], beats[tracked]
+    residuals = times - grid.time_at(numbers)
+
+    def piece_of(n):
+        return np.maximum(np.searchsorted(grid.beats, n, side="right") - 1, 0)
+
+    first = math.floor(grid.beat_at(0.0)) - grid.beats_per_bar
+    last = math.ceil(grid.beat_at(duration)) + 1
+    wanted = np.arange(first, last + 1)
+    args = (numbers, residuals, piece_of(numbers), wanted, piece_of(wanted))
+    wide = _smooth(*args, WIDE_BEATS, 1)
+    drifting = np.abs(wide) > FOLLOW_TOLERANCE
+    if not drifting.any():
+        return None
+    # Follow the whole stretch around any drift, not only its peak, which would leave
+    # the grid partway between the two where the drift is small, and ease in and out
+    # over a bar so the grid does not jump
+    spread = np.convolve(drifting, np.ones(2 * WIDE_BEATS + 1), "same") > 0
+    ease = np.ones(2 * EASE_BEATS + 1) / (2 * EASE_BEATS + 1)
+    share = np.clip(np.convolve(spread.astype(float), ease, "same"), 0, 1)
+    offsets = _smooth(*args, SMOOTH_BEATS, 2) * share
+    at = grid.time_at(wanted) + offsets
+    # Past the last tracked beat, and before the first, hold the tempo the music had
+    # there rather than going back to the fitted one: Good Luck, Babe! ends slowed to 80
+    lo, hi = np.searchsorted(wanted, [numbers.min(), numbers.max()])
+    if 0 < lo:
+        at[:lo] = at[lo] - (at[lo + 1] - at[lo]) * (lo - np.arange(lo))
+    if hi < len(at) - 1:
+        at[hi + 1:] = at[hi] + (at[hi] - at[hi - 1]) * (np.arange(hi + 1, len(at)) - hi)
+    if (np.diff(at) <= 0).any():
+        return None
+
+    # From the first bar line in the recording, so Mixxx counts bars from a downbeat
+    bars = np.flatnonzero((wanted % grid.beats_per_bar == 0) & (at >= 0))
+    inside = np.flatnonzero(at <= duration)
+    if not len(bars) or not len(inside) or inside[-1] - bars[0] < 2:
+        return None
+    begin, end = int(bars[0]), int(inside[-1])
+    if np.abs(at[begin:end + 1] - grid.time_at(wanted[begin:end + 1])).max() <= MARKER_TOLERANCE:
+        return None
+    # The model's own pieces are where the tempo changes at once, keep them as markers
+    breaks = set(np.searchsorted(wanted, grid.beats).tolist())
+    nodes = [begin]
+    while nodes[-1] < end:
+        a = nodes[-1]
+        b = a + 1
+        while b < end and b not in breaks:
+            span = np.arange(a, b + 2)
+            line = at[a] + (at[b + 1] - at[a]) * (span - a) / (b + 1 - a)
+            if np.abs(at[span] - line).max() > MARKER_TOLERANCE:
+                break
+            b += 1
+        nodes.append(b)
+    nodes = np.array(nodes)
+    tempos = 60 * np.diff(wanted[nodes]) / np.diff(at[nodes])
+    tempos = np.r_[tempos, tempos[-1]]
+    main = weighted_median(tempos[:-1], np.diff(at[nodes]))
+    return Grid(main, float(at[begin]), grid.beats_per_bar, grid.changes,
+                pieces=(at[nodes], wanted[nodes], tempos), model=grid)
 
 
 # ------------------------------------------------------------------------- fitting
@@ -274,6 +583,8 @@ LOCAL_FIT = 0.75
 # but Beat This drifts for six beats at 175 s, and THE GREATEST's last bars slow freely.
 MIN_PASSAGE_BEATS = 16
 MAX_TEMPO_CHANGES = 8
+# The smallest tempo change, as a share of the tempo before it
+MIN_CHANGE = 0.02
 
 
 def local_tempo(following, passage, main_bpm, downbeats, beats_per_bar):
@@ -367,6 +678,10 @@ def tempo_changes(beats, downbeats, bpm, beat_zero, beats_per_bar):
                 continue
             change = local_tempo(beats[beats >= begin], passage, bpm, downbeats, beats_per_bar)
             if change is None:
+                continue
+            # A small step is drift, which `follow` keeps to without a sudden change.
+            # Good Luck, Babe! drifts between 116 and 117 BPM and read as two changes.
+            if abs(math.log(change["bpm"] / grid.tempos[-1])) < math.log(1 + MIN_CHANGE):
                 continue
             if change.get("bar"):
                 change["time"] = _walk_back(change, beats, grid, beats_per_bar)

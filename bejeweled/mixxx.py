@@ -96,7 +96,7 @@ def beats_blob(grid, duration: float, rate: int) -> tuple[str, bytes]:
     changes is a BeatMap, every beat listed, which Mixxx folds back into markers when it
     loads the track. Both are protobuf messages from Mixxx's beats.proto.
     """
-    if not grid.changes:
+    if len(grid.times) == 1:
         bpm = _message(1, _varint(1 << 3 | 1) + struct.pack("<d", grid.bpm))
         first = _message(2, _beat(round(grid.beat_zero * rate)))
         return "BeatGrid-2.0", bpm + first
