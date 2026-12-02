@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import os
 import re
+import struct
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import __version__, config
 from .stems import Stem, StemSet
@@ -41,9 +42,11 @@ def colors(spec: str | None, cfg: dict):
     return config.palette_spec(cfg)
 
 
-def _write_ni(stem_set: StemSet, out_dir: str, cfg: dict, merge, codec, palette) -> str:
+def _write_ni(stem_set: StemSet, out_dir: str, cfg: dict, merge, codec, palette,
+              analyze: bool | None = None) -> str:
     out_path = os.path.join(out_dir, f"{safe(stem_set.title)}.stem.mp4")
     write_ni(stem_set, out_path, cfg, merge=merge, codec=codec, palette=palette)
+    after_write(stem_set, out_path, cfg, analyze)
     return out_path
 
 
@@ -72,6 +75,120 @@ def write_ni(stem_set: StemSet, out_path: str, cfg: dict, *, merge=None, codec=N
             if found:
                 stem_set.cover = None
     return out_path
+
+
+# --------------------------------------------------------------------------- analyze
+
+@dataclass
+class Analyzed:
+    """What `analyze_file` found and wrote."""
+
+    path: str
+    grid: object = None
+    downbeat_found: bool = False
+    off_grid: list = field(default_factory=list)
+    grid_error: str | None = None
+    lyrics: str | None = None
+    lyrics_error: str | None = None
+    cues: list = field(default_factory=list)
+    left_out: list = field(default_factory=list)
+    mixxx: dict | None = None
+
+
+def after_write(stem_set: StemSet, out_path: str, cfg: dict, analyze: bool | None) -> None:
+    """Analyse a stem file just written, when asked to or the config says to.
+
+    A new file is not in Mixxx's library yet, so only its tags are written, and Mixxx
+    reads them when it imports the file.
+    """
+    if analyze is None:
+        analyze = cfg.get("analyze", {}).get("on_write", False)
+    if analyze:
+        stem_set.extra["analysis"] = analyze_file(out_path, cfg, mixxx=False)
+
+
+def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None = None,
+                 sections: bool = True, mixxx: bool | None = None,
+                 mixxx_library: str | None = None, replace_cues: bool = False,
+                 device: str | None = None) -> Analyzed:
+    """Give an MP4 a beat grid and section cues as Serato tags, and optionally write
+    them to Mixxx's library too.
+
+    The grid is Beat This's, fitted to a tempo with changes. The sections come from
+    Apple Music's lyrics, `lyrics` or the file in the configured folder whose artist and
+    title match. Only tags are rewritten, the audio is never touched.
+    """
+    from . import beatgrid, serato
+    from . import ffmpeg as ff
+    from . import sections as sec
+    from .sources.separate import read_tags
+
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"no such file: {path}")
+    if not path.lower().endswith((".mp4", ".m4a")):
+        raise ValueError(f"{os.path.basename(path)} is not an MP4, and only MP4s carry these tags")
+
+    mixxx_cfg = cfg.get("mixxx", {})
+    if mixxx is None:
+        mixxx = mixxx_cfg.get("write", False)
+    library = None
+    if mixxx:
+        from . import mixxx as mx
+        library = mx.Library(mx.find_database(mixxx_library, cfg))
+        # Before the work, so an open Mixxx costs nothing
+        library.check_closed()
+
+    ffmpeg = ff.find_ffmpeg()
+    info = ff.probe(ffmpeg, path)
+    duration = float(info.get("format", {}).get("duration") or 0)
+    result = Analyzed(path)
+
+    if grid:
+        try:
+            found = beatgrid.analyze(path, ffmpeg, device or cfg.get("analyze", {}).get("device", "cpu"))
+            result.grid, result.downbeat_found = found.grid, found.downbeat_found
+            result.off_grid = found.off_grid
+        except beatgrid.GridError as e:
+            if "Beat This" in str(e):
+                raise
+            result.grid_error = str(e)
+
+    if sections:
+        tags = read_tags(info)
+        result.lyrics = lyrics or sec.find_lyrics(
+            os.path.expanduser(cfg.get("lyrics", {}).get("folder", "")), tags["artist"], tags["title"])
+        if result.lyrics:
+            try:
+                parts = sec.read_sections(result.lyrics, duration)
+                result.cues = sec.to_cues(parts, result.grid, duration)
+            except sec.LyricsError as e:
+                result.lyrics_error = str(e)
+    tags = {}
+    if result.grid is not None:
+        tags[serato.BEATGRID] = serato.beatgrid(result.grid.markers(), result.grid.tempos[-1])
+    if result.grid is not None or result.cues:
+        # Cues are replaced only by new ones, so a song with no lyrics keeps the cues
+        # and loops it had, from Serato or an earlier run
+        existing = ni_stem.read_freeform(path, serato.MEAN).get(serato.MARKERS2)
+        try:
+            serato.entries_of(existing) if existing else None
+        except (ValueError, struct.error):
+            existing = None
+        kept, result.left_out = sec.fit(result.cues)
+        tags[serato.MARKERS2] = serato.markers2(
+            [serato.Cue(i, cue.start, cue.label, cue.color) for i, cue in enumerate(kept)]
+            if result.cues else None,
+            bpm_lock=True if result.grid is not None else None, existing=existing)
+    if tags:
+        ni_stem.inject_itunes_tags(path, freeform=tags, mean=serato.MEAN)
+    if result.grid is not None:
+        bpm = f"{result.grid.bpm:.6f}".rstrip("0").rstrip(".")
+        ni_stem.inject_itunes_tags(path, freeform={"BPM": bpm}, bpm=round(result.grid.bpm))
+
+    if library is not None:
+        result.mixxx = library.write(path, result.grid, duration, result.cues, replace_cues)
+    return result
 
 
 def _four_stems(stem_set: StemSet, folder: str) -> StemSet:
@@ -190,7 +307,8 @@ def rip_festival(track: dict, out_dir: str, cfg: dict, *, keys: str | None = Non
                  suffix: str | None = None, no_suffix: bool = False, cover: bool = True,
                  trim_countin: bool = True, fmt: str | None = None, codec: str | None = None,
                  palette: str | None = None, engine_library: str | None = None,
-                 engine_key: str | None = None, progress=None) -> Written:
+                 engine_key: str | None = None, progress=None,
+                 analyze: bool | None = None) -> Written:
     from .sources import festival
 
     fmt = _format(fmt, cfg)
@@ -211,7 +329,7 @@ def rip_festival(track: dict, out_dir: str, cfg: dict, *, keys: str | None = Non
     if fmt == "files":
         return Written(work, stem_set)
 
-    out_path = _write_ni(stem_set, out_dir, cfg, festival.NI_MERGE, codec, palette)
+    out_path = _write_ni(stem_set, out_dir, cfg, festival.NI_MERGE, codec, palette, analyze)
     stems = target and write_engine(stem_set, out_path, target, festival.NI_MERGE)
     for stem in stem_set.stems:
         os.remove(stem.path)
@@ -271,7 +389,8 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
                   device: str | None = None, suffix: str | None = None,
                   no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                   palette: str | None = None, engine_library: str | None = None,
-                  engine_key: str | None = None, progress=None) -> Written:
+                  engine_key: str | None = None, progress=None,
+                  analyze: bool | None = None) -> Written:
     from . import demucs as dm
     from .sources import separate
 
@@ -299,7 +418,7 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
     if fmt == "files":
         return Written(work, stem_set)
 
-    out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette)
+    out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette, analyze)
     stems = target and write_engine(stem_set, out_path, target, separate.NI_MERGE)
     written = [s.path for s in stem_set.stems] + [stem_set.cover]
     if stem_set.master != os.path.abspath(path):
@@ -321,7 +440,8 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
                device: str | None = None, suffix: str | None = None,
                no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                palette: str | None = None, engine_library: str | None = None,
-               engine_key: str | None = None, progress=None) -> Written:
+               engine_key: str | None = None, progress=None,
+               analyze: bool | None = None) -> Written:
     """Graft the vocal of an explicit mix into real stems of its clean edit.
 
     `stems` is a stem file or a folder of stems, and is never written to. The mix is
@@ -404,7 +524,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
         return Written(work, stem_set)
 
     merge = {"Lead": "Other"} if stem_set.get("Lead") else None
-    out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette)
+    out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette, analyze)
     engine_stems = target and write_engine(stem_set, out_path, target, merge)
     written = unpacked + [grafted, cover]
     if stem_set.master != clean.master:
@@ -422,7 +542,8 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
                 device: str | None = None, suffix: str | None = None,
                 no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                 palette: str | None = None, engine_library: str | None = None,
-                engine_key: str | None = None, progress=None) -> Written:
+                engine_key: str | None = None, progress=None,
+                analyze: bool | None = None) -> Written:
     """Lay real stems along another version of the song, such as an extended mix.
 
     `stems` is a stem file or a folder of stems, and is never written to. Only what
@@ -490,7 +611,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
         return Written(work, stem_set)
 
     merge = {"Lead": "Other"} if stem_set.get("Lead") else None
-    out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette)
+    out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette, analyze)
     engine_stems = target and write_engine(stem_set, out_path, target, merge)
     written = unpacked + [s.path for s in stem_set.stems] + [cover, stem_set.master]
     for leftover in written:
@@ -508,7 +629,8 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
                   suffix: str | None = None, no_suffix: bool = False,
                   fmt: str | None = None, codec: str | None = None,
                   palette: str | None = None, engine_library: str | None = None,
-                  engine_key: str | None = None, progress=None) -> Written:
+                  engine_key: str | None = None, progress=None,
+                  analyze: bool | None = None) -> Written:
     """Build stems from any two or all of a song's mix, instrumental and acapella.
 
     None of the three is written to. The mix, where there is one, is the mixdown.
@@ -545,7 +667,7 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
     if fmt == "files":
         return Written(work, stem_set)
 
-    out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette)
+    out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette, analyze)
     engine_stems = target and write_engine(stem_set, out_path, target, separate.NI_MERGE)
     written = [s.path for s in stem_set.stems] + [stem_set.cover]
     if stem_set.master not in given.values():

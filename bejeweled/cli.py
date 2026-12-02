@@ -35,6 +35,13 @@ def _add_output_options(parser, with_format=True):
         parser.add_argument("--engine-library",
                             help="the Engine Library folder, for --format engine")
         parser.add_argument("--engine-key", help="Engine DJ's stems key, as hex")
+    _add_analyze_flag(parser)
+
+
+def _add_analyze_flag(parser):
+    parser.add_argument("--analyze", action=argparse.BooleanOptionalAction, default=None,
+                        help="give the stem file a beat grid and section cues, see "
+                             "`bejeweled analyze` (default: on_write under [analyze])")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -166,6 +173,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--suffix", help="appended to the title, e.g. '(ENGINE)'")
     p_conv.add_argument("--no-suffix", action="store_true", help="never append a suffix")
 
+    _add_analyze_flag(p_conv)
+
+    p_an = sub.add_parser("analyze", help="give stem files a beat grid and section cues "
+                                          "that Mixxx reads")
+    p_an.add_argument("files", nargs="+", help=".stem.mp4 files, or other MP4s")
+    p_an.add_argument("--lyrics", metavar="JSON",
+                      help="Apple Music lyrics saved by OutOfTheWoods, for one file "
+                           "(default: the match in the folder under [lyrics])")
+    p_an.add_argument("--no-grid", action="store_true", help="leave the beat grid alone")
+    p_an.add_argument("--no-sections", action="store_true", help="add no section cues")
+    p_an.add_argument("--mixxx", action=argparse.BooleanOptionalAction, default=None,
+                      help="also write them to Mixxx's library, for tracks already in it "
+                           "(default: write under [mixxx])")
+    p_an.add_argument("--mixxx-library", help="mixxxdb.sqlite, or the folder holding it")
+    p_an.add_argument("--replace-cues", action="store_true",
+                      help="replace a track's hotcues in Mixxx's library, which are "
+                           "otherwise kept")
+
     p_color = sub.add_parser("recolor", help="restyle existing stem files in place")
     p_color.add_argument("files", nargs="+")
     p_color.add_argument("--palette", required=True,
@@ -196,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         handler = {"graft": _graft, "extend": _extend, "assemble": _assemble}[args.action]
     else:
         handler = {
-            "separate": _separate, "convert": _convert, "recolor": _recolor,
+            "separate": _separate, "convert": _convert, "analyze": _analyze, "recolor": _recolor,
             "palette": _palette, "info": _info, "config": _config, "mcp": _mcp,
         }[args.command]
 
@@ -242,7 +267,7 @@ def _rip(args) -> int:
         track, args.out, cfg, keys=args.keys, suffix=args.suffix, no_suffix=args.no_suffix,
         cover=not args.no_cover, trim_countin=not args.keep_countin, fmt=args.format,
         codec=args.codec, palette=args.palette, engine_library=args.engine_library,
-        engine_key=args.engine_key, progress=progress,
+        engine_key=args.engine_key, progress=progress, analyze=args.analyze,
     )
     print()
 
@@ -269,6 +294,8 @@ def _report(written, wrote_track=True) -> None:
     elif wrote_track:
         print(f"wrote {written.path}")
     _report_multitrack(written.stem_set)
+    if written.stem_set.extra.get("analysis"):
+        _report_analysis(written.stem_set.extra["analysis"])
     if written.engine_stems:
         print(f"wrote {written.engine_stems}")
 
@@ -353,6 +380,7 @@ def _separate_one(path, args, cfg) -> int:
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
+        analyze=args.analyze,
     )
     print()
 
@@ -377,6 +405,7 @@ def _graft(args) -> int:
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
+        analyze=args.analyze,
     )
     print()
 
@@ -399,6 +428,7 @@ def _extend(args) -> int:
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=_stages(),
+        analyze=args.analyze,
     )
     print()
 
@@ -424,7 +454,7 @@ def _assemble(args) -> int:
         title=args.title, separator=args.separator, model=args.model, device=args.device,
         suffix=args.suffix, no_suffix=args.no_suffix, fmt=args.format, codec=args.codec,
         palette=args.palette, engine_library=args.engine_library,
-        engine_key=args.engine_key, progress=_stages(),
+        engine_key=args.engine_key, progress=_stages(), analyze=args.analyze,
     )
     print()
 
@@ -614,8 +644,91 @@ def _convert_one(target, args, cfg):
         merge = {"Lead": "Other"} if stem_set.get("Lead") else None
     jobs.write_ni(stem_set, out_path, cfg, merge=merge, codec=args.codec,
                   palette=args.palette, names=names, find_cover=not args.no_cover)
+    jobs.after_write(stem_set, out_path, cfg, args.analyze)
     stems = engine and jobs.write_engine(stem_set, out_path, engine, merge)
     return jobs.Written(out_path, stem_set, stems), True
+
+
+def _analyze(args) -> int:
+    if args.lyrics and len(args.files) > 1:
+        raise ValueError("--lyrics is one song's, so it takes one file")
+    if args.no_grid and args.no_sections:
+        raise ValueError("--no-grid and --no-sections leave nothing to do")
+    from .beatgrid import GridError
+    from .mixxx import MixxxError
+
+    cfg = config.load()
+    failed = []
+    for number, path in enumerate(args.files, 1):
+        if len(args.files) > 1:
+            print(f"[{number}/{len(args.files)}] {os.path.basename(path)}")
+        try:
+            result = jobs.analyze_file(
+                path, cfg, grid=not args.no_grid, lyrics=args.lyrics,
+                sections=not args.no_sections, mixxx=args.mixxx,
+                mixxx_library=args.mixxx_library, replace_cues=args.replace_cues)
+        except (GridError, MixxxError):
+            # Beat This missing or Mixxx open, which every file after would meet too
+            raise
+        except (FFmpegError, ValueError, RuntimeError, FileNotFoundError) as e:
+            if len(args.files) == 1:
+                raise
+            print(f"  error: {e}", file=sys.stderr)
+            failed.append(path)
+            continue
+        _report_analysis(result, sections=not args.no_sections)
+    if failed:
+        print(f"\n{len(failed)} of {len(args.files)} failed:", file=sys.stderr)
+        for path in failed:
+            print(f"  {path}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _report_analysis(result, sections: bool = True) -> None:
+    grid = result.grid
+    if grid is not None:
+        line = f"  grid {grid.bpm:.2f} BPM from {grid.beat_zero:.3f}s"
+        if grid.changes:
+            line += ", then " + ", ".join(f"{c['bpm']:.2f} at {_clock(c['time'])}"
+                                         for c in grid.changes)
+        print(line)
+        if not result.downbeat_found:
+            print("  no downbeat heard, check bar one")
+        if grid.beats_per_bar != 4:
+            # Mixxx counts every bar as four beats
+            print(f"  {grid.beats_per_bar} beats to the bar, Mixxx will draw bars of four")
+        for begin, end in result.off_grid:
+            print(f"  off the grid {_clock(begin)}-{_clock(end)}")
+    elif result.grid_error:
+        print(f"  no grid: {result.grid_error}")
+    if not sections:
+        return _report_mixxx(result.mixxx)
+    if result.lyrics_error:
+        print(f"  no sections: {result.lyrics_error}")
+    elif not result.lyrics:
+        print("  no sections, no lyrics found for it")
+    elif not result.cues:
+        print("  no sections, the lyrics have none")
+    else:
+        print("  " + ", ".join(f"{cue.label or '?'} {_clock(cue.start)}" for cue in result.cues))
+        if result.left_out:
+            print(f"  past the 8 cues Serato tags hold: {', '.join(result.left_out)}")
+    _report_mixxx(result.mixxx)
+
+
+def _report_mixxx(done) -> None:
+    if done is not None:
+        if not done["in_library"]:
+            print("  not in Mixxx's library, it reads the tags when it imports the file")
+        else:
+            if done["grid"]:
+                print("  wrote the grid to Mixxx's library")
+            if done["cues"]:
+                print(f"  wrote {done['cues']} cues to Mixxx's library")
+            elif done["kept_cues"]:
+                print(f"  kept the {done['kept_cues']} hotcues the track has in Mixxx, "
+                      "pass --replace-cues to replace them")
 
 
 def _recolor(args) -> int:

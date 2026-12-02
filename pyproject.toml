@@ -11,6 +11,10 @@ dependencies = [
     "numpy>=1.26",
 ]
 
+[project.optional-dependencies]
+# Beat This for beat grids. It brings torch, so it is left out unless asked for.
+grid = ["beat-this>=1.1.0"]
+
 [project.scripts]
 bejeweled = "bejeweled.cli:main"
 

@@ -19,6 +19,8 @@ uv run bejeweled --help
 
 FFmpeg is taken from your `PATH`. Set `BEJEWELED_FFMPEG` to override it.
 
+`bejeweled analyze` needs Beat This, installed with `uv sync --extra grid`, see [Beat grids and sections](docs/analyze.md).
+
 `bejeweled separate` also needs audio-separator, or demucs, neither of which is installed with bejeweled, see [Separation](docs/separate.md).
 
 ## Use
@@ -36,6 +38,8 @@ bejeweled convert track.stem.mp4     # give a stem file its Engine DJ stems
 bejeweled convert track.stem.mp4 --format files     # unpack it into separate stems
 
 bejeweled info track.stem.mp4        # show a stem file's metadata
+
+bejeweled analyze track.stem.mp4     # a beat grid and section cues, for Mixxx
 
 bejeweled festival list                  # browse Fortnite Festival's catalogue
 bejeweled festival list "chappell roan"
@@ -59,6 +63,7 @@ Each source is its own subcommand, so `bejeweled festival --help` lists what Fes
 | [Fortnite Festival](docs/festival.md) | Ripping tracks, the metadata Festival provides, and the count-in it puts on every song |
 | [Native Instruments stems](docs/ni.md) | What a `.stem.mp4` contains, which codecs work where, and what bejeweled writes inside it |
 | [Engine DJ](docs/engine.md) | Adding a song to an Engine DJ library with its stems, and what a `.stems` file contains |
+| [Beat grids and sections](docs/analyze.md) | Beat grids with tempo changes and section cues from Apple Music's lyrics, written as tags Mixxx imports or into Mixxx's library |
 | [MCP server](docs/mcp.md) | Running bejeweled as a server for an agent, and the tools it offers |
 
 ## Colours

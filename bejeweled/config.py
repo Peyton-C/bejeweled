@@ -82,6 +82,28 @@ mark_titles = true
 # helped it, AC for an acapella and IN for an instrumental: (RF IN), (RF AC IN).
 mark_titles = true
 
+[analyze]
+# Give every stem file bejeweled writes a beat grid and section cues, as
+# `bejeweled analyze` does. Needs bejeweled installed with the grid extra.
+on_write = false
+
+# Beat This's device: cpu, cuda or mps.
+# device = "cpu"
+
+[lyrics]
+# Where OutOfTheWoods saves Apple Music lyrics, for section cues. A song's lyrics are
+# found by its artist and title.
+# folder = "~/Developer/Projects/OutOfTheWoods/captures/Lyrics"
+
+[mixxx]
+# Also write grids and cues into Mixxx's library when analysing, for tracks already
+# in it. Quit Mixxx first.
+write = false
+
+# mixxxdb.sqlite, or the folder holding it. Left unset, bejeweled looks where Mixxx
+# keeps it.
+# library = "~/Library/Containers/org.mixxx.mixxx/Data/Library/Application Support/Mixxx"
+
 [engine]
 # The folder named Engine Library, for format = "engine". Quit Engine DJ before
 # writing to it.

@@ -143,6 +143,8 @@ reach.
 to a track in a library, so `engine.py` owns the library and its database while
 `writers/engine_stem.py` only makes the audio, and `jobs.py` puts the two together.
 
+`analyze` is neither a source nor a writer. It works on a stem file already written, of any origin, and only rewrites its tags: `beatgrid.py` fits the grid, `sections.py` reads the cues out of Apple Music's lyrics, `serato.py` encodes both as the tags Mixxx imports, and `mixxx.py` writes them to a Mixxx library instead when asked. Beat This needs torch, so it is the `grid` extra and imported only when a grid is wanted.
+
 `jobs.py` runs a source through to a written file. The command line and the MCP server
 both call it, so neither carries its own copy of the pipeline, and a setting resolves
 the same way from either.
