@@ -51,6 +51,8 @@ backgrounds = ["#1E1E1E"]
 [metadata]
 # Record which tool and which source produced the file, in the comment field.
 write_comment = true
+# Look up cover art on iTunes, then Deezer, for a song that arrives without any.
+find_cover = true
 
 [separate]
 # roformer is the cleanest. hybrid is a little less clean but never lost to demucs
@@ -70,6 +72,14 @@ separator = "roformer"
 # its own letters, RF for roformer, HY for hybrid and DE for demucs, followed by SR
 # for a surround mix or AT for an Atmos render: (RF), (RF SR), (RF AT). Setting
 # title_suffix here replaces them all.
+mark_titles = true
+
+[combine]
+# Mark grafted titles, since part of the vocal is a separation. The separator's
+# letters follow a plus, and join a marker the stems already had: (+RF), (FN +RF).
+# Extended titles are marked the same way when anything was separated.
+# Assembled titles get the separator's letters and one pair for each part that
+# helped it, AC for an acapella and IN for an instrumental: (RF IN), (RF AC IN).
 mark_titles = true
 
 [engine]

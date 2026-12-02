@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import tempfile
 
 from . import __version__, config, jobs, palette as pal
 from .demucs import DemucsError
@@ -76,6 +77,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_sep.add_argument("--suffix", help="appended to the title instead of a marker such as '(RF)'")
     p_sep.add_argument("--no-suffix", action="store_true", help="never append a suffix")
 
+    p_comb = sub.add_parser("combine", help="build stems from more than one version of a song")
+    comb = p_comb.add_subparsers(dest="action", required=True)
+
+    c_graft = comb.add_parser("graft", help="put the explicit vocal into real stems of "
+                                            "the clean edit")
+    c_graft.add_argument("stems", help="a .stem.mp4 or a folder of stems, of the clean edit")
+    c_graft.add_argument("mix", help="the explicit release, as an ordinary mixed song")
+    _add_output_options(c_graft)
+    c_graft.add_argument("--title", help="the title to give the result (default: the "
+                                         "mix's title tag, or the stems' title)")
+    c_graft.add_argument("--separator", choices=list(SEPARATORS),
+                         help=f"what separates the mix (default: {DEFAULT_SEPARATOR})")
+    c_graft.add_argument("--model", help="demucs model, for demucs and the hybrid")
+    c_graft.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    c_graft.add_argument("--suffix", help="appended to the title instead of a marker "
+                                          "such as '(+RF)'")
+    c_graft.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+
+    c_ext = comb.add_parser("extend", help="lay real stems along another version of the "
+                                           "song, such as an extended mix")
+    c_ext.add_argument("stems", help="a .stem.mp4 or a folder of stems")
+    c_ext.add_argument("mix", help="the other version, as an ordinary mixed song")
+    _add_output_options(c_ext)
+    c_ext.add_argument("--title", help="the title to give the result (default: the "
+                                       "mix's title tag, or its file name)")
+    c_ext.add_argument("--separator", choices=list(SEPARATORS),
+                       help=f"what separates what only the mix has (default: {DEFAULT_SEPARATOR})")
+    c_ext.add_argument("--model", help="demucs model, for demucs and the hybrid")
+    c_ext.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    c_ext.add_argument("--suffix", help="appended to the title instead of a marker "
+                                        "such as '(+RF)'")
+    c_ext.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+
+    c_asm = comb.add_parser("assemble", help="build stems from a song's mix, instrumental "
+                                             "and acapella, any two or all three")
+    c_asm.add_argument("--mix", help="the full song")
+    c_asm.add_argument("--instrumental", help="the song without its vocal")
+    c_asm.add_argument("--acapella", help="the vocal alone")
+    _add_output_options(c_asm)
+    c_asm.add_argument("--title", help="the title to give the result (default: the "
+                                       "title tag of the mix, or of the instrumental)")
+    c_asm.add_argument("--separator", choices=list(SEPARATORS),
+                       help=f"what separates (default: {DEFAULT_SEPARATOR})")
+    c_asm.add_argument("--model", help="demucs model, for demucs and the hybrid")
+    c_asm.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    c_asm.add_argument("--suffix", help="appended to the title instead of a marker "
+                                        "such as '(RF IN)'")
+    c_asm.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+
     # --- verbs that act on stem files, whatever produced them ---
     p_conv = sub.add_parser("convert", help="build a stem file from a folder of stems, or "
                                             "Engine DJ stems or separate stems from a "
@@ -83,7 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("inputs", nargs="+", metavar="input",
                         help="folders of stems, or .stem.mp4 files")
     p_conv.add_argument("-o", "--out", help="output .stem.mp4 path for one folder, or "
-                                            "the stems folder for one .stem.mp4")
+                                            "the stems folder for one .stem.mp4; for "
+                                            "several, the folder they all go in")
     p_conv.add_argument("--format", choices=CONVERT_FORMATS, default=None,
                         help="ni-stem, engine to add it to an Engine DJ library with its "
                              "stems, or files to unpack a .stem.mp4 into separate stems "
@@ -95,6 +146,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("-j", "--jobs", type=int,
                         help="how many inputs to convert at once (default: one per core)")
     p_conv.add_argument("--palette", help="palette name, or 4 comma-separated hex colours")
+    p_conv.add_argument("--slots", help="what a folder's four stems are, in order, when "
+                                        "they are not drums, bass, other and vocals, "
+                                        "e.g. Drums,Music,Sax,Vocals")
+    p_conv.add_argument("--assign", action="append", metavar="NAME=SLOT",
+                        help="put a folder's file in a slot, or skip it, overriding "
+                             "what its name says; NAME may be a glob, e.g. 'BGV*=Vocals'. "
+                             "Repeat for more")
+    p_conv.add_argument("--title", help="the title, for one folder (default: the "
+                                        "folder's name)")
+    p_conv.add_argument("--artist", help="the artist, for every folder given")
+    p_conv.add_argument("--album", help="the album, for every folder given; with "
+                                        "--artist its cover is used for them all")
+    cover = p_conv.add_mutually_exclusive_group()
+    cover.add_argument("--cover", metavar="IMAGE",
+                       help="cover art for a folder, instead of looking it up")
+    cover.add_argument("--no-cover", action="store_true",
+                       help="do not look up cover art for a folder")
     p_conv.add_argument("--suffix", help="appended to the title, e.g. '(ENGINE)'")
     p_conv.add_argument("--no-suffix", action="store_true", help="never append a suffix")
 
@@ -124,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "festival":
         handler = {"rip": _rip, "list": _list}[args.action]
+    elif args.command == "combine":
+        handler = {"graft": _graft, "extend": _extend, "assemble": _assemble}[args.action]
     else:
         handler = {
             "separate": _separate, "convert": _convert, "recolor": _recolor,
@@ -198,8 +268,26 @@ def _report(written, wrote_track=True) -> None:
         print(f"wrote {len(written.stem_set.stems)} stems to {written.path}")
     elif wrote_track:
         print(f"wrote {written.path}")
+    _report_multitrack(written.stem_set)
     if written.engine_stems:
         print(f"wrote {written.engine_stems}")
+
+
+def _report_multitrack(stem_set) -> None:
+    """Which file went where, so a name read wrongly can be put right with --assign."""
+    slots = stem_set.extra.get("slots")
+    if not slots:
+        return
+    labels = stem_set.extra.get("slot_names") or {}
+    unsorted = set(stem_set.extra.get("unsorted", ()))
+    for slot in NI_SLOTS:
+        members = [f"{name}?" if name in unsorted else name
+                   for name, into in slots.items() if into == slot]
+        print(f"  {labels.get(slot, slot):<8} {', '.join(members) or '-'}")
+    for name, why in stem_set.extra.get("skipped", {}).items():
+        print(f"  left out {name}, {why}")
+    if unsorted:
+        print("  ? names nothing bejeweled recognises, so went in Other")
 
 
 def _separate(args) -> int:
@@ -241,7 +329,8 @@ def _separate(args) -> int:
     return 0
 
 
-def _separate_one(path, args, cfg) -> int:
+def _stages():
+    """A progress callback that prints each stage of a separation on its own line."""
     last = [None]
 
     def progress(done, total, stage="separating"):
@@ -254,6 +343,11 @@ def _separate_one(path, args, cfg) -> int:
             last[0] = (stage, percent)
             print(f"\r  {stage} {percent}%", end="", flush=True)
 
+    return progress
+
+
+def _separate_one(path, args, cfg) -> int:
+    progress = _stages()
     written = jobs.separate_file(
         path, args.out, cfg, separator=args.separator, layout=args.layout,
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
@@ -271,6 +365,92 @@ def _separate_one(path, args, cfg) -> int:
     return 0
 
 
+def _clock(seconds: float) -> str:
+    return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
+
+
+def _graft(args) -> int:
+    cfg = config.load()
+    progress = _stages()
+    written = jobs.graft_file(
+        args.stems, args.mix, args.out, cfg, title=args.title, separator=args.separator,
+        model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
+        fmt=args.format, codec=args.codec, palette=args.palette,
+        engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
+    )
+    print()
+
+    report = written.stem_set.extra["graft"]
+    print(f"  grafted {len(report.windows)} places, {report.seconds:.1f}s of "
+          f"{report.stem.lower()}: {' '.join(_clock(w.start) for w in report.windows)}")
+    if report.only_clean:
+        # Printed because nothing was done there, and it may be an edit worth checking
+        print(f"  left alone, only in the stems: "
+              f"{' '.join(_clock(w.start) for w in report.only_clean)}")
+
+    _report(written)
+    return 0
+
+
+def _extend(args) -> int:
+    cfg = config.load()
+    written = jobs.extend_file(
+        args.stems, args.mix, args.out, cfg, title=args.title, separator=args.separator,
+        model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
+        fmt=args.format, codec=args.codec, palette=args.palette,
+        engine_library=args.engine_library, engine_key=args.engine_key, progress=_stages(),
+    )
+    print()
+
+    report = written.stem_set.extra["extension"]
+    print("  " + ", ".join(f"{p.kind} {_clock(p.start)}-{_clock(p.end)}"
+                           for p in report.pieces))
+    if report.dropped:
+        # Printed because the stems had it and the file does not
+        print(f"  only in the stems, left out: "
+              f"{' '.join(f'{_clock(w.start)}-{_clock(w.end)}' for w in report.dropped)}")
+    if report.separated:
+        print(f"  seams on a {report.bpm:.1f} BPM grid" if report.bpm
+              else "  no steady beat found, seams where the versions part")
+
+    _report(written)
+    return 0
+
+
+def _assemble(args) -> int:
+    cfg = config.load()
+    written = jobs.assemble_file(
+        args.out, cfg, mix=args.mix, instrumental=args.instrumental, acapella=args.acapella,
+        title=args.title, separator=args.separator, model=args.model, device=args.device,
+        suffix=args.suffix, no_suffix=args.no_suffix, fmt=args.format, codec=args.codec,
+        palette=args.palette, engine_library=args.engine_library,
+        engine_key=args.engine_key, progress=_stages(),
+    )
+    print()
+
+    report = written.stem_set.extra["assembly"]
+    if "mix" not in report.parts:
+        # Printed because it is an assumption, and a wrong one is heard at once
+        print("  no mix to line the parts up against, taken as starting together")
+    for part, offset in report.offsets.items():
+        if abs(offset) >= 0.0005:
+            print(f"  {part} starts {abs(offset):.3f}s {'later' if offset > 0 else 'earlier'} "
+                  f"than the mix, lined up")
+    if report.vocals == "acapella":
+        print("  vocals: the acapella")
+    elif report.vocals == "null":
+        print(f"  vocals: the mix less the instrumental, which nulled by {report.null_db:.0f} dB")
+    else:
+        print(f"  vocals: separated from the mix less the instrumental, which nulled "
+              f"by only {report.null_db:.0f} dB")
+    others = {"instrumental": "the instrumental", "remainder": "the mix less the acapella",
+              "mix": "the mix, which the acapella would not come out of"}
+    print(f"  the rest: separated from {others[report.separated[0]]}")
+
+    _report(written)
+    return 0
+
+
 def _list(args) -> int:
     from .sources import festival
 
@@ -283,11 +463,36 @@ def _list(args) -> int:
 
 def _convert(args) -> int:
     if args.out and len(args.inputs) > 1:
-        raise ValueError("-o names one output, so it takes one input")
+        if os.path.exists(args.out) and not os.path.isdir(args.out):
+            raise ValueError(f"-o takes a folder for several inputs, and {args.out} is a file")
+        os.makedirs(args.out, exist_ok=True)
+    if args.title and len(args.inputs) > 1:
+        raise ValueError("--title names one song, so it takes one input")
     if args.jobs is not None and args.jobs < 1:
         raise ValueError("--jobs is at least 1")
+    if args.cover and not os.path.isfile(args.cover):
+        raise FileNotFoundError(f"no cover image at {args.cover}")
 
     cfg = config.load()
+    with tempfile.TemporaryDirectory(prefix="bejeweled-cover-") as work:
+        args.cover = args.cover or _album_cover(args, cfg, work)
+        return _convert_all(args, cfg)
+
+
+def _album_cover(args, cfg, work):
+    """The album's cover, looked up once so every song of it shares one."""
+    if (not args.album or not args.artist or args.no_cover
+            or not cfg.get("metadata", {}).get("find_cover", True)):
+        return None
+    from . import artwork
+
+    found = artwork.find_album(args.artist, args.album, work)
+    if not found:
+        print(f"no cover found for {args.album}, looking one up for each song")
+    return found
+
+
+def _convert_all(args, cfg) -> int:
     if len(args.inputs) == 1:
         _report(*_convert_one(args.inputs[0], args, cfg))
         return 0
@@ -322,14 +527,47 @@ def _convert(args) -> int:
     return 0
 
 
+def _slots(spec: str | None):
+    """The four slot names --slots gives, or None."""
+    if not spec:
+        return None
+    names = [name.strip() for name in spec.split(",")]
+    if len(names) != len(NI_SLOTS) or not all(names):
+        raise ValueError(f"--slots takes {len(NI_SLOTS)} names, such as Drums,Music,Sax,Vocals")
+    if len({name.lower() for name in names}) != len(names):
+        raise ValueError("--slots names each slot once")
+    return names
+
+
+def _assignments(specs):
+    """The (name, slot) pairs --assign gives."""
+    pairs = []
+    for spec in specs or ():
+        name, sep, slot = spec.rpartition("=")
+        if not sep or not name.strip() or not slot.strip():
+            raise ValueError(f"--assign takes NAME=SLOT, such as 'Loops=Drums', not {spec!r}")
+        pairs.append((name.strip(), slot.strip()))
+    return pairs
+
+
 def _convert_one(target, args, cfg):
     """Convert one input, returning what was written and whether the track itself was."""
     from .sources import local
 
+    names = _slots(args.slots)
+    assign = _assignments(args.assign)
     if local.is_stem_file(target):
+        for flag, given in (("--slots", names), ("--assign", assign),
+                            ("--title", args.title), ("--artist", args.artist),
+                            ("--album", args.album), ("--cover", args.cover)):
+            if given:
+                raise ValueError(f"{flag} is for a folder of stems, and "
+                                 f"{os.path.basename(target)} is a stem file")
         if args.format == "ni-stem":
             raise ValueError(f"{os.path.basename(target)} is already a stem file")
         if args.format == "files":
+            if len(args.inputs) > 1:
+                return jobs.stem_file_to_files(target, parent=args.out), True
             return jobs.stem_file_to_files(target, args.out), True
         return jobs.stem_file_to_engine(target, cfg, engine_library=args.engine_library,
                                         engine_key=args.engine_key), False
@@ -339,7 +577,19 @@ def _convert_one(target, args, cfg):
     fmt = args.format or cfg.get("output", {}).get("format")
     engine = jobs.engine_target(fmt if fmt == "engine" else "ni-stem", cfg,
                                 args.engine_library, args.engine_key)
-    stem_set = local.from_folder(target)
+    stem_set = local.from_folder(target, title=args.title, artist=args.artist, names=names,
+                                 assign=assign)
+    if args.album:
+        stem_set.album = args.album
+    if args.cover:
+        stem_set.cover = args.cover
+    slots = stem_set.extra.get("slots")
+    if names and not slots:
+        missing = [name for name in names if not stem_set.get(name)]
+        unnamed = [name for name in stem_set.names() if name not in names]
+        if missing or unnamed:
+            raise ValueError(f"{target} has {', '.join(stem_set.names())}, and --slots "
+                             f"names {', '.join(names)}")
 
     suffix = None if args.no_suffix else (args.suffix or _source_suffix(local, cfg))
     if suffix:
@@ -347,18 +597,23 @@ def _convert_one(target, args, cfg):
     if cfg.get("metadata", {}).get("write_comment", True):
         stem_set.comment = stem_set.describe_source(__version__)
 
-    out_path = args.out or os.path.join(
+    out_path = os.path.join(
         os.path.dirname(os.path.normpath(target)) or ".",
         f"{jobs.safe(stem_set.title)}.stem.mp4",
     )
-    merge = {"Lead": "Other"} if stem_set.get("Lead") else None
-    ni_stem.write(
-        stem_set, out_path,
-        codec=args.codec or cfg.get("output", {}).get("codec", "aac"),
-        sample_rate=cfg.get("output", {}).get("sample_rate", 44100),
-        merge=merge,
-        colors=_colors(args, cfg),
-    )
+    if args.out and os.path.isdir(args.out):
+        out_path = os.path.join(args.out, os.path.basename(out_path))
+    elif args.out:
+        out_path = args.out
+    if slots:
+        merge = slots
+    elif names:
+        # Each named stem to the slot in its position, whatever that slot is called
+        merge = dict(zip(names, NI_SLOTS))
+    else:
+        merge = {"Lead": "Other"} if stem_set.get("Lead") else None
+    jobs.write_ni(stem_set, out_path, cfg, merge=merge, codec=args.codec,
+                  palette=args.palette, names=names, find_cover=not args.no_cover)
     stems = engine and jobs.write_engine(stem_set, out_path, engine, merge)
     return jobs.Written(out_path, stem_set, stems), True
 

@@ -121,8 +121,177 @@ def test_convert_takes_stem_files_and_an_engine_library(parser):
     assert parser.parse_args(["convert", "a.stem.mp4", "--format", "files"]).format == "files"
 
 
+def test_convert_takes_one_artist_for_several_folders(capsys):
+    from bejeweled.cli import main
+
+    assert main(["convert", "a", "b", "--title", "Song"]) == 1
+    assert "--title names one song" in capsys.readouterr().err
+    assert main(["convert", "a", "b", "--artist", "100 gecs", "--jobs", "0"]) == 1
+    assert "--jobs is at least 1" in capsys.readouterr().err
+
+
 def test_convert_refuses_what_the_input_already_is(tmp_path, capsys):
     from bejeweled.cli import main
 
     assert main(["convert", str(tmp_path), "--format", "files"]) == 1
     assert "already a folder of stems" in capsys.readouterr().err
+
+
+def test_convert_names_the_slots_of_a_folder(tmp_path, monkeypatch, capsys):
+    """Stems are matched to --slots by name and keep that order in the file."""
+    import subprocess
+
+    from bejeweled import ffmpeg as ff
+    from bejeweled.cli import main
+    from bejeweled.writers import ni_stem
+
+    try:
+        ffmpeg = ff.find_ffmpeg()
+    except ff.FFmpegError:
+        pytest.skip("FFmpeg not available")
+    # An empty config, so the user's own cannot send this to their Engine library
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(tmp_path / "config.toml"))
+
+    folder = tmp_path / "Song"
+    folder.mkdir()
+    for name, freq in (("drums", 110), ("Music", 220), ("sax", 440), ("vocals", 880)):
+        subprocess.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+                        f"sine=frequency={freq}:duration=1:sample_rate=44100",
+                        "-ac", "2", str(folder / f"{name}.wav")], check=True)
+
+    out = str(tmp_path / "Song.stem.mp4")
+    assert main(["convert", str(folder), "--slots", "Drums,Music,Sax,Vocals", "-o", out]) == 0
+    names = [s["name"] for s in ni_stem.read_metadata(out)["stems"]]
+    assert names == ["Drums", "Music", "Sax", "Vocals"]
+
+    capsys.readouterr()
+    assert main(["convert", str(folder), "--slots", "Drums,Bass,Sax,Vocals", "-o", out]) == 1
+    assert "--slots names Drums, Bass, Sax, Vocals" in capsys.readouterr().err
+    assert main(["convert", str(folder), "--slots", "Drums,Music,Vocals", "-o", out]) == 1
+    assert "--slots takes 4 names" in capsys.readouterr().err
+    assert main(["convert", out, "--slots", "Drums,Music,Sax,Vocals"]) == 1
+    assert "is a stem file" in capsys.readouterr().err
+
+
+def test_convert_embeds_the_cover_it_is_given(tmp_path, monkeypatch, capsys):
+    import subprocess
+
+    from bejeweled import artwork
+    from bejeweled import ffmpeg as ff
+    from bejeweled.cli import main
+
+    try:
+        ffmpeg = ff.find_ffmpeg()
+    except ff.FFmpegError:
+        pytest.skip("FFmpeg not available")
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setattr(artwork, "find", lambda *a, **k: pytest.fail("looked up a cover"))
+
+    folder = tmp_path / "Song"
+    folder.mkdir()
+    for name in ("drums", "bass", "other", "vocals"):
+        subprocess.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+                        "sine=duration=1:sample_rate=44100", "-ac", "2",
+                        str(folder / f"{name}.wav")], check=True)
+    cover = str(tmp_path / "cover.png")
+    subprocess.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+                    "color=red:size=64x64", "-frames:v", "1", cover], check=True)
+
+    out = str(tmp_path / "Song.stem.mp4")
+    assert main(["convert", str(folder), "--artist", "100 gecs", "--cover", cover,
+                 "-o", out]) == 0
+    assert any(s.get("disposition", {}).get("attached_pic")
+               for s in ff.probe(ffmpeg, out)["streams"])
+
+    assert main(["convert", str(folder), "--cover", str(tmp_path / "missing.jpg")]) == 1
+    assert "no cover image" in capsys.readouterr().err
+    assert main(["convert", out, "--cover", cover]) == 1
+    assert "is a stem file" in capsys.readouterr().err
+
+
+def test_convert_shares_one_album_cover(tmp_path, monkeypatch):
+    import os
+    import shutil
+    import subprocess
+
+    from bejeweled import artwork
+    from bejeweled import ffmpeg as ff
+    from bejeweled.cli import main
+
+    try:
+        ffmpeg = ff.find_ffmpeg()
+    except ff.FFmpegError:
+        pytest.skip("FFmpeg not available")
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setattr(artwork, "find", lambda *a, **k: pytest.fail("looked up a song"))
+    cover = str(tmp_path / "cover.png")
+    subprocess.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+                    "color=red:size=64x64", "-frames:v", "1", cover], check=True)
+    lookups = []
+
+    def find_album(artist, album, out_dir, session=None):
+        lookups.append((artist, album))
+        return shutil.copy(cover, out_dir)
+
+    monkeypatch.setattr(artwork, "find_album", find_album)
+
+    folders = []
+    for song in ("757", "money machine"):
+        folder = tmp_path / song
+        folder.mkdir()
+        for name in ("drums", "bass", "other", "vocals"):
+            subprocess.run([ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i",
+                            "sine=duration=1:sample_rate=44100", "-ac", "2",
+                            str(folder / f"{name}.wav")], check=True)
+        folders.append(str(folder))
+
+    out = tmp_path / "out"
+    assert main(["convert", *folders, "--artist", "100 gecs", "--album", "1000 gecs",
+                 "-o", str(out)]) == 0
+    assert lookups == [("100 gecs", "1000 gecs")]
+    for song in ("757", "money machine"):
+        info = ff.probe(ffmpeg, str(out / f"{song}.stem.mp4"))
+        assert info["format"]["tags"]["album"] == "1000 gecs"
+        assert any(s.get("disposition", {}).get("attached_pic") for s in info["streams"])
+
+    # And back out again, each into its own folder of stems
+    files = tmp_path / "files"
+    assert main(["convert", *(str(out / f"{song}.stem.mp4") for song in ("757", "money machine")),
+                 "--format", "files", "-o", str(files)]) == 0
+    assert sorted(os.listdir(files)) == ["757 - stems", "money machine - stems"]
+
+
+def test_convert_refuses_a_file_as_the_folder_for_several(tmp_path, capsys):
+    from bejeweled.cli import main
+
+    taken = tmp_path / "taken"
+    taken.write_text("")
+    assert main(["convert", "a", "b", "-o", str(taken)]) == 1
+    assert "-o takes a folder for several inputs" in capsys.readouterr().err
+
+
+def test_combine_scopes_its_actions_like_a_source(parser):
+    args = parser.parse_args(["combine", "graft", "clean.stem.mp4", "explicit.flac",
+                              "--title", "Song", "--separator", "hybrid"])
+    assert (args.command, args.action) == ("combine", "graft")
+    assert (args.stems, args.mix, args.title, args.separator) == (
+        "clean.stem.mp4", "explicit.flac", "Song", "hybrid")
+    with pytest.raises(SystemExit):
+        parser.parse_args(["combine"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["combine", "graft", "clean.stem.mp4"])
+
+
+def test_extend_takes_the_stems_and_the_other_version(parser):
+    args = parser.parse_args(["combine", "extend", "song.stem.mp4", "extended.flac",
+                              "--title", "Song (Extended)"])
+    assert (args.command, args.action) == ("combine", "extend")
+    assert (args.stems, args.mix, args.title) == ("song.stem.mp4", "extended.flac",
+                                                  "Song (Extended)")
+
+
+def test_assemble_takes_its_parts_as_options(parser):
+    args = parser.parse_args(["combine", "assemble", "--mix", "song.flac",
+                              "--instrumental", "inst.flac", "--separator", "demucs"])
+    assert (args.command, args.action) == ("combine", "assemble")
+    assert (args.mix, args.instrumental, args.acapella) == ("song.flac", "inst.flac", None)

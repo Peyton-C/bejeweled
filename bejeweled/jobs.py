@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 
 from . import __version__, config
-from .stems import StemSet
+from .stems import Stem, StemSet
 from .writers import engine_stem, ni_stem
 
 FORMATS = ("ni-stem", "engine", "files")
@@ -43,14 +43,43 @@ def colors(spec: str | None, cfg: dict):
 
 def _write_ni(stem_set: StemSet, out_dir: str, cfg: dict, merge, codec, palette) -> str:
     out_path = os.path.join(out_dir, f"{safe(stem_set.title)}.stem.mp4")
-    ni_stem.write(
-        stem_set, out_path,
-        codec=codec or cfg.get("output", {}).get("codec", "aac"),
-        sample_rate=cfg.get("output", {}).get("sample_rate", 44100),
-        merge=merge,
-        colors=colors(palette, cfg),
-    )
+    write_ni(stem_set, out_path, cfg, merge=merge, codec=codec, palette=palette)
     return out_path
+
+
+def write_ni(stem_set: StemSet, out_path: str, cfg: dict, *, merge=None, codec=None,
+             palette=None, names=None, find_cover: bool = True) -> str:
+    """Write the stem file, looking up cover art first when the set has none."""
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="bejeweled-cover-") as work:
+        found = None
+        if (find_cover and not stem_set.cover
+                and cfg.get("metadata", {}).get("find_cover", True)):
+            from . import artwork
+            found = artwork.find(stem_set.artist, stem_set.title, work)
+        stem_set.cover = found or stem_set.cover
+        try:
+            ni_stem.write(
+                stem_set, out_path,
+                codec=codec or cfg.get("output", {}).get("codec", "aac"),
+                sample_rate=cfg.get("output", {}).get("sample_rate", 44100),
+                merge=merge,
+                colors=colors(palette, cfg),
+                names=names,
+            )
+        finally:
+            if found:
+                stem_set.cover = None
+    return out_path
+
+
+def _four_stems(stem_set: StemSet, folder: str) -> StemSet:
+    """Refuse a multitrack where a combine needs one stem per slot."""
+    if stem_set.extra.get("slots"):
+        raise ValueError(f"{folder} is a multitrack, `bejeweled convert` it to a stem "
+                         "file first and give that instead")
+    return stem_set
 
 
 def _format(fmt: str | None, cfg: dict) -> str:
@@ -122,18 +151,19 @@ def stem_file_to_engine(path: str, cfg: dict, *, engine_library: str | None = No
     return Written(path, stem_set, stems)
 
 
-def stem_file_to_files(path: str, out_dir: str | None = None) -> Written:
+def stem_file_to_files(path: str, out_dir: str | None = None,
+                       parent: str | None = None) -> Written:
     """Unpack an existing NI stem file into a folder of its four stems.
 
-    The folder goes beside the stem file unless `out_dir` names it, under the name a
-    rip gives its own, so `convert` reads it back the same way.
+    The folder goes beside the stem file, or in `parent`, unless `out_dir` names it,
+    under the name a rip gives its own, so `convert` reads it back the same way.
     """
     from .sources import local
 
     path = os.path.abspath(path)
     base = os.path.basename(path)[:-len(".stem.mp4")]
     out_dir = os.path.abspath(out_dir) if out_dir else os.path.join(
-        os.path.dirname(path), f"{base} - stems")
+        parent or os.path.dirname(path), f"{base} - stems")
     return Written(out_dir, local.from_stem_file(path, out_dir))
 
 
@@ -282,3 +312,247 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
     if not os.listdir(work):
         os.rmdir(work)
     return Written(out_path, stem_set, stems)
+
+
+# --------------------------------------------------------------------------- combine
+
+def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | None = None,
+               separator: str | None = None, model: str | None = None,
+               device: str | None = None, suffix: str | None = None,
+               no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
+               palette: str | None = None, engine_library: str | None = None,
+               engine_key: str | None = None, progress=None) -> Written:
+    """Graft the vocal of an explicit mix into real stems of its clean edit.
+
+    `stems` is a stem file or a folder of stems, and is never written to. The mix is
+    separated only for its vocal, and only the stretches that differ are used.
+    """
+    import shutil
+
+    from . import demucs as dm
+    from . import ffmpeg as ff
+    from .sources import combine, local, separate
+
+    fmt = _format(fmt, cfg)
+    target = engine_target(fmt, cfg, engine_library, engine_key)
+    sep_cfg = cfg.get("separate", {})
+    separator = _separator(separator, cfg)
+    out_dir = os.path.abspath(out_dir)
+    if not os.path.isfile(mix):
+        raise FileNotFoundError(f"no such file: {mix}")
+
+    ffmpeg = ff.find_ffmpeg()
+    mix_title = separate.read_tags(ff.probe(ffmpeg, mix))["title"]
+    stems = os.path.abspath(stems)
+    # Named after the stems rather than the mix, whose file name is whatever it was
+    # downloaded as
+    base = (os.path.basename(stems)[:-len(".stem.mp4")] if local.is_stem_file(stems)
+            else os.path.basename(stems))
+    work = os.path.join(out_dir, f"{safe(base)} - grafted")
+    donor_dir = os.path.join(work, ".donor")
+
+    cover = None
+    try:
+        if local.is_stem_file(stems):
+            clean = local.from_stem_file(stems, work, ffmpeg)
+            cover = separate._extract_cover(ffmpeg, stems, ff.probe(ffmpeg, stems), work)
+            clean.cover = cover
+            unpacked = [s.path for s in clean.stems]
+        else:
+            clean = _four_stems(local.from_folder(stems), stems)
+            unpacked = []
+        clean.require(combine.GRAFT_STEM)
+
+        donor = separate.separate(
+            mix, donor_dir, separator=separator,
+            model=model or sep_cfg.get("model"),
+            device=device or sep_cfg.get("device") or dm.default_device(),
+            progress=progress,
+        )
+        stem_set = combine.graft(clean, donor.require(combine.GRAFT_STEM).path, work,
+                                 ffmpeg=ffmpeg)
+        if not stem_set.extra["graft"].windows:
+            # Better nothing than a file marked as grafted that is only the stems
+            raise ValueError("the two versions differ nowhere bejeweled can hear, "
+                             "so there is nothing to graft")
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    shutil.rmtree(donor_dir, ignore_errors=True)
+
+    marker = None if no_suffix else suffix or config.title_suffix(
+        combine.SOURCE_NAME, combine.title_marker(separator),
+        combine.MARK_TITLES_BY_DEFAULT, cfg)
+    named = title or mix_title
+    stem_set.title = (combine.mark_title(named, marker, carry_from=clean.title) if named
+                      else combine.mark_title(clean.title, marker))
+    report = stem_set.extra["graft"]
+    stem_set.source = (f"{report.stem.lower()} grafted in {len(report.windows)} places "
+                       f"from {donor.source}")
+    if cfg.get("metadata", {}).get("write_comment", True):
+        stem_set.comment = stem_set.describe_source(__version__)
+
+    grafted = stem_set.require(report.stem).path
+    if fmt == "files":
+        # A folder of stems is read in place, so the ones left alone are copied in
+        # beside the grafted one to make the folder whole
+        for index, stem in enumerate(stem_set.stems):
+            if os.path.dirname(stem.path) != work:
+                copy = os.path.join(work, os.path.basename(stem.path))
+                shutil.copy2(stem.path, copy)
+                stem_set.stems[index] = Stem(stem.name, copy, stem.color)
+        return Written(work, stem_set)
+
+    merge = {"Lead": "Other"} if stem_set.get("Lead") else None
+    out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette)
+    engine_stems = target and write_engine(stem_set, out_path, target, merge)
+    written = unpacked + [grafted, cover]
+    if stem_set.master != clean.master:
+        written.append(stem_set.master)
+    for leftover in written:
+        if leftover and os.path.exists(leftover):
+            os.remove(leftover)
+    if not os.listdir(work):
+        os.rmdir(work)
+    return Written(out_path, stem_set, engine_stems)
+
+
+def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | None = None,
+                separator: str | None = None, model: str | None = None,
+                device: str | None = None, suffix: str | None = None,
+                no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
+                palette: str | None = None, engine_library: str | None = None,
+                engine_key: str | None = None, progress=None) -> Written:
+    """Lay real stems along another version of the song, such as an extended mix.
+
+    `stems` is a stem file or a folder of stems, and is never written to. Only what
+    the other version has and the stems do not is separated, and nothing at all when
+    it is only shorter.
+    """
+    import shutil
+
+    from . import demucs as dm
+    from . import ffmpeg as ff
+    from .sources import combine, local, separate
+
+    fmt = _format(fmt, cfg)
+    target = engine_target(fmt, cfg, engine_library, engine_key)
+    sep_cfg = cfg.get("separate", {})
+    separator = _separator(separator, cfg)
+    out_dir = os.path.abspath(out_dir)
+    if not os.path.isfile(mix):
+        raise FileNotFoundError(f"no such file: {mix}")
+
+    ffmpeg = ff.find_ffmpeg()
+    mix_title = separate.read_tags(ff.probe(ffmpeg, mix))["title"]
+    stems = os.path.abspath(stems)
+    base = (os.path.basename(stems)[:-len(".stem.mp4")] if local.is_stem_file(stems)
+            else os.path.basename(stems))
+    work = os.path.join(out_dir, f"{safe(base)} - extended")
+
+    cover = None
+    try:
+        if local.is_stem_file(stems):
+            given = local.from_stem_file(stems, work, ffmpeg)
+            cover = separate._extract_cover(ffmpeg, stems, ff.probe(ffmpeg, stems), work)
+            given.cover = cover
+            unpacked = [s.path for s in given.stems]
+        else:
+            given = _four_stems(local.from_folder(stems), stems)
+            unpacked = []
+        stem_set = combine.extend(
+            given, mix, work, separator=separator,
+            model=model or sep_cfg.get("model"),
+            device=device or sep_cfg.get("device") or dm.default_device(),
+            progress=progress, ffmpeg=ffmpeg,
+        )
+        report = stem_set.extra["extension"]
+        if (len([p for p in report.pieces if p.kind != "silence"]) == 1
+                and not report.dropped):
+            # Better nothing than a file that is only the stems again
+            raise ValueError("the two versions are the same edit, so there is nothing "
+                             "to extend")
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+
+    # Nothing separated is real stems cut to another edit, which needs no marker of
+    # its own beyond the one the stems carried
+    marker = None if no_suffix else suffix or (config.title_suffix(
+        combine.SOURCE_NAME, combine.title_marker(separator),
+        combine.MARK_TITLES_BY_DEFAULT, cfg) if report.separated else None)
+    named = title or mix_title or os.path.splitext(os.path.basename(mix))[0]
+    stem_set.title = combine.mark_title(named, marker, carry_from=given.title)
+    if cfg.get("metadata", {}).get("write_comment", True):
+        stem_set.comment = stem_set.describe_source(__version__)
+
+    if fmt == "files":
+        return Written(work, stem_set)
+
+    merge = {"Lead": "Other"} if stem_set.get("Lead") else None
+    out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette)
+    engine_stems = target and write_engine(stem_set, out_path, target, merge)
+    written = unpacked + [s.path for s in stem_set.stems] + [cover, stem_set.master]
+    for leftover in written:
+        if leftover and os.path.exists(leftover):
+            os.remove(leftover)
+    if not os.listdir(work):
+        os.rmdir(work)
+    return Written(out_path, stem_set, engine_stems)
+
+
+def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
+                  instrumental: str | None = None, acapella: str | None = None,
+                  title: str | None = None, separator: str | None = None,
+                  model: str | None = None, device: str | None = None,
+                  suffix: str | None = None, no_suffix: bool = False,
+                  fmt: str | None = None, codec: str | None = None,
+                  palette: str | None = None, engine_library: str | None = None,
+                  engine_key: str | None = None, progress=None) -> Written:
+    """Build stems from any two or all of a song's mix, instrumental and acapella.
+
+    None of the three is written to. The mix, where there is one, is the mixdown.
+    """
+    from . import demucs as dm
+    from .sources import combine, separate
+
+    fmt = _format(fmt, cfg)
+    target = engine_target(fmt, cfg, engine_library, engine_key)
+    sep_cfg = cfg.get("separate", {})
+    separator = _separator(separator, cfg)
+    out_dir = os.path.abspath(out_dir)
+    given = combine.given_parts(mix, instrumental, acapella)
+    base = os.path.splitext(os.path.basename(next(iter(given.values()))))[0]
+    work = os.path.join(out_dir, f"{safe(combine.plain_title(base))} - stems")
+
+    stem_set = combine.assemble(
+        work, **given, separator=separator,
+        model=model or sep_cfg.get("model"),
+        device=device or sep_cfg.get("device") or dm.default_device(),
+        progress=progress,
+    )
+
+    if title:
+        stem_set.title = title
+    marker = None if no_suffix else suffix or config.title_suffix(
+        combine.SOURCE_NAME, combine.assembly_marker(given, separator),
+        combine.MARK_TITLES_BY_DEFAULT, cfg)
+    if marker:
+        stem_set.title = f"{stem_set.title} {marker}"
+    if cfg.get("metadata", {}).get("write_comment", True):
+        stem_set.comment = stem_set.describe_source(__version__)
+
+    if fmt == "files":
+        return Written(work, stem_set)
+
+    out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette)
+    engine_stems = target and write_engine(stem_set, out_path, target, separate.NI_MERGE)
+    written = [s.path for s in stem_set.stems] + [stem_set.cover]
+    if stem_set.master not in given.values():
+        written.append(stem_set.master)
+    for leftover in written:
+        if leftover and os.path.exists(leftover):
+            os.remove(leftover)
+    if not os.listdir(work):
+        os.rmdir(work)
+    return Written(out_path, stem_set, engine_stems)
