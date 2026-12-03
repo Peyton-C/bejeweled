@@ -476,6 +476,36 @@ def test_analyze_writes_the_grid_and_takes_sections_out_of_the_file(song, tmp_pa
     assert len(ni_stem.read_freeform(song, jobs.BEJEWELED_MEAN)[jobs.GRIDS_TAG].split()) == 2
 
 
+def test_analyze_writes_sections_and_words_for_other_software(song, tmp_path, monkeypatch):
+    found = beatgrid.Analysis(beatgrid.Grid(120, 0.5), np.array([]), np.array([]), 10, True)
+    monkeypatch.setattr(beatgrid, "analyze", lambda *a, **k: found)
+    path = tmp_path / "lyrics.json"
+    path.write_text(json.dumps({
+        "source": {"artist": "Britney Spears", "title": "Toxic", "duration": 10.0, "timing": "Word"},
+        "agents": [{"id": "v1", "type": "person"}],
+        "sections": [{"part": "Verse", "begin": 2.4, "end": 6.0}, {"part": "Chorus", "begin": 6.6, "end": 9.0}],
+        "lines": [{"key": "L1", "agent": "v1", "begin": 2.4, "end": 3.1, "text": "Baby, can't",
+                   "words": [{"text": "Baby,", "norm": "baby", "begin": 2.4, "end": 2.8, "background": False},
+                             {"text": "can't", "norm": "can't", "begin": 2.8, "end": 3.1, "background": True}]}],
+    }))
+    jobs.analyze_file(song, {}, lyrics=str(path))
+    tags = ni_stem.read_freeform(song, jobs.BEJEWELED_MEAN)
+    sections = json.loads(tags[sec.SECTIONS_TAG])
+    assert sections["version"] == 1 and sections["on_grid"]
+    assert [(s["label"], s["part"], s["start"], s["end"]) for s in sections["sections"]] == [
+        ("Intro", "Intro", 0.5, 2.5), ("Verse", "Verse", 2.5, 6.5), ("Chorus", "Chorus", 6.5, 10.0)]
+    lyrics = json.loads(tags[sec.LYRICS_TAG])
+    assert lyrics["parts"][0] == {"part": "Verse", "begin": 2.4, "end": 6.0}
+    assert lyrics["lines"][0]["words"][1] == {"text": "can't", "begin": 2.8, "end": 3.1, "background": True}
+    assert "norm" not in tags[sec.LYRICS_TAG]
+
+    # Lyrics for another edit leave what the file has
+    path.write_text(json.dumps({"source": {"duration": 30.0}, "sections": [], "lines": []}))
+    result = jobs.analyze_file(song, {}, lyrics=str(path))
+    assert result.lyrics_error
+    assert ni_stem.read_freeform(song, jobs.BEJEWELED_MEAN) == tags
+
+
 def test_analyze_doubles_the_grid(song, monkeypatch):
     found = beatgrid.Analysis(beatgrid.Grid(70, 0.5), np.array([]), np.array([]), 10, True)
     monkeypatch.setattr(beatgrid, "analyze", lambda *a, **k: found)

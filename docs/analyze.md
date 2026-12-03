@@ -35,7 +35,7 @@ The grid keeps its downbeats, and doubling puts a beat exactly halfway between e
 ## Sections
 Sections come from Apple Music's lyrics, as OutOfTheWoods saves them. Point `folder` under `[lyrics]` at where it saves them, and bejeweled finds a song's lyrics by its artist and title, ignoring any title marker. Pass `--lyrics` to give one file's directly.
 
-Section cues go on hotcues 9 to 32 in Mixxx's library, written with `--mixxx`, so hotcues 1 to 8, the ones skins and controllers show, stay free for your own. They are not written into the file, since Mixxx imports a file's cues onto 1 to 8. A section cue an earlier bejeweled put in a file is taken out of it.
+Section cues go on hotcues 9 to 32 in Mixxx's library, written with `--mixxx`, so hotcues 1 to 8, the ones skins and controllers show, stay free for your own. They are not written into the file as cues, since Mixxx imports a file's cues onto 1 to 8, and a section cue an earlier bejeweled put in a file is taken out of it. The sections and the lyrics go into the file in atoms of their own, for other software to read.
 
 Apple labels the sung parts of a song and times them to the word, so the labels can be trusted, but nothing between them is labelled. Apple splits a section into blocks of a few lines, and bejeweled gives each section one cue. Pass `--phrases` for a cue on every block, lettered within its section: Verse 1a, Verse 1b. bejeweled adds an Intro when more than a bar plays before anything is sung. Repeats of a part in a row are one cue, and a part that comes back is numbered, Chorus 1, Chorus 2. Each cue moves to the nearest bar line, since a sung part often starts on a pickup before it.
 
@@ -84,5 +84,19 @@ The grid is Serato's beat grid tag, in an iTunes freeform atom named `com.serato
 The BPM lock goes in Serato's cue tag, `com.serato.dj:markersv2`. bejeweled sets only the lock there, and keeps the cues, loops and track colour already in it.
 
 bejeweled keeps the last eight grids it wrote to a file in a freeform atom named `bejeweled:grids`. That is how it tells a lock Mixxx set when it imported one of them from a lock set by hand.
+
+bejeweled writes the sections and the lyrics they came from into freeform atoms of its own, `bejeweled:sections` and `bejeweled:lyrics`, for software other than Mixxx. Both are compact JSON with a `version`, now 1. They are written whenever lyrics fit the file, with or without `--mixxx`, and a file whose lyrics are missing or refused keeps the ones it had.
+
+| Atom | Field | Holds |
+| --- | --- | --- |
+| `sections` | `on_grid` | Whether the starts were moved to bar lines |
+| `sections` | `sections` | Each section's `label`, Apple's `part`, `start`, `end` and `color`, the same sections Mixxx gets as cues, so `--phrases` applies |
+| `lyrics` | `timing` | `Word` or `Line`, how finely Apple times the song. Lines timed only as lines have no words |
+| `lyrics` | `language`, `duration`, `isrc` | From Apple's lyrics |
+| `lyrics` | `agents` | The singers, each an `id` and a `type` |
+| `lyrics` | `parts` | Apple's song parts with their `begin` and `end`, timed to the singing rather than the bar |
+| `lyrics` | `lines` | Each line's `begin`, `end`, `agent`, `text` and `words`, each word its `text`, `begin`, `end` and whether it is a `background` vocal |
+
+Times are seconds in the file. Lyrics are licensed text, so a file with them should stay in your own library.
 
 In Mixxx's library, a grid at one tempo is a `BeatGrid-2.0`, a first beat and a BPM, and any other is a `BeatMap-1.0` listing every beat.

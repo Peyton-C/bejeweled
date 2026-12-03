@@ -97,15 +97,77 @@ def find_lyrics(folder: str, artist: str | None, title: str | None) -> str | Non
     return None
 
 
-def read_sections(path: str, duration: float | None = None) -> list[Section]:
-    """The sections in a lyrics file, refusing ones timed to another edit of the song."""
+def read_lyrics(path: str, duration: float | None = None) -> dict:
+    """A lyrics file, refusing one timed to another edit of the song."""
     with open(path, encoding="utf-8") as f:
         lyrics = json.load(f)
     length = lyrics.get("source", {}).get("duration")
     if duration and length and abs(length - duration) > DURATION_TOLERANCE:
         raise LyricsError(f"{os.path.basename(path)} is timed to a {length:.1f} s version "
                           f"of the song, and this file runs {duration:.1f} s")
+    return lyrics
+
+
+def sections_of(lyrics: dict) -> list[Section]:
     return [Section(s.get("part"), float(s["begin"])) for s in lyrics.get("sections", [])]
+
+
+def read_sections(path: str, duration: float | None = None) -> list[Section]:
+    """The sections in a lyrics file, refusing ones timed to another edit of the song."""
+    return sections_of(read_lyrics(path, duration))
+
+
+# The freeform atoms under bejeweled's own mean that carry these for other software.
+# Each is JSON with a version, so a reader can tell a layout it does not know.
+SECTIONS_TAG = "sections"
+LYRICS_TAG = "lyrics"
+TAG_VERSION = 1
+
+
+def _t(seconds) -> float | None:
+    return None if seconds is None else round(float(seconds), 3)
+
+
+def sections_tag(cues: list[SectionCue], duration: float | None, on_grid: bool) -> str:
+    """The sections as bejeweled labels them, the same ones Mixxx gets as cues.
+
+    Each runs to the next one's start and the last to the end of the file, so a reader
+    has the whole song's layout without working the ends out itself.
+    """
+    ends = [cue.start for cue in cues[1:]] + [duration or None]
+    return json.dumps({
+        "version": TAG_VERSION,
+        "on_grid": on_grid,
+        "sections": [{"label": cue.label, "part": cue.part, "start": _t(cue.start),
+                      "end": _t(end), "color": cue.color} for cue, end in zip(cues, ends)],
+    }, ensure_ascii=False, separators=(",", ":"))
+
+
+def lyrics_tag(lyrics: dict) -> str:
+    """Apple's lyrics as timed, every line with its singer and every word in it.
+
+    Apple's own song parts go in too, timed to the singing rather than moved to the bar,
+    for software that places sections its own way. The search keys OutOfTheWoods adds,
+    `norm` and the line keys, are left out, which keeps a song to a few tens of kB.
+    """
+    source = lyrics.get("source", {})
+    return json.dumps({
+        "version": TAG_VERSION,
+        "timing": source.get("timing"),
+        "language": source.get("language"),
+        "duration": _t(source.get("duration")),
+        "isrc": source.get("isrc"),
+        "agents": [{"id": a.get("id"), "type": a.get("type")} for a in lyrics.get("agents", [])],
+        "parts": [{"part": s.get("part"), "begin": _t(s.get("begin")), "end": _t(s.get("end"))}
+                  for s in lyrics.get("sections", [])],
+        "lines": [{
+            "begin": _t(line.get("begin")), "end": _t(line.get("end")),
+            "agent": line.get("agent"), "text": line.get("text", ""),
+            "words": [{"text": w.get("text", ""), "begin": _t(w.get("begin")),
+                       "end": _t(w.get("end")), "background": bool(w.get("background"))}
+                      for w in line.get("words") or []],
+        } for line in lyrics.get("lines", [])],
+    }, ensure_ascii=False, separators=(",", ":"))
 
 
 def to_cues(sections: list[Section], grid=None, duration: float | None = None,

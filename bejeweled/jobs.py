@@ -174,8 +174,14 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
             os.path.expanduser(cfg.get("lyrics", {}).get("folder", "")), tags["artist"], tags["title"])
         if result.lyrics:
             try:
-                parts = sec.read_sections(result.lyrics, duration)
-                result.cues = sec.to_cues(parts, result.grid, duration, phrases=phrases)
+                found_lyrics = sec.read_lyrics(result.lyrics, duration)
+                result.cues = sec.to_cues(sec.sections_of(found_lyrics), result.grid,
+                                          duration, phrases=phrases)
+                # A song with no lyrics, or lyrics for another edit, keeps the ones it had
+                ni_stem.inject_itunes_tags(path, mean=BEJEWELED_MEAN, freeform={
+                    sec.LYRICS_TAG: sec.lyrics_tag(found_lyrics),
+                    sec.SECTIONS_TAG: result.cues and sec.sections_tag(
+                        result.cues, duration, on_grid=result.grid is not None)})
             except sec.LyricsError as e:
                 result.lyrics_error = str(e)
 
