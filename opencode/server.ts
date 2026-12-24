@@ -10,21 +10,22 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
 
-// Each stem goes out at full quality. Audio is billed per second, not per byte, so this costs
-// upload size rather than tokens.
+// Copy supported codecs where possible. Audio is billed per second, not per byte.
 //
 // Gemini gets the stem copied as written where it accepts the codec, otherwise re-encoded to
 // FLAC, which loses nothing: it takes no ALAC or raw PCM in an MP4. AAC stays in an MP4 rather
 // than going out as a bare ADTS stream, because the encoder's first 1024 samples are priming
 // that only the MP4's edit list marks for skipping, and ADTS put every timestamp 23 ms late.
 //
-// Every other model gets FLAC, about four times the size. MiMo over the Chat API heard MP3,
+// OpenAI Responses accepts M4A and Ogg but not FLAC, so Astra gets WAV for the other codecs.
+// https://developers.openai.com/api/docs/guides/audio-understanding
+//
+// Other models get FLAC, about four times the size. MiMo over the Chat API heard MP3,
 // WAV and FLAC, ignored an M4A and rejected ADTS, so FLAC is the one lossless choice there.
-const OUTPUTS: Record<string, { args: string[]; mime: string; extension: string }> = {
-  aac: { args: ["-c:a", "copy", "-f", "mp4"], mime: "audio/mp4", extension: "m4a" },
-  flac: { args: ["-c:a", "copy", "-f", "flac"], mime: "audio/flac", extension: "flac" },
-  opus: { args: ["-c:a", "copy", "-f", "ogg"], mime: "audio/ogg", extension: "ogg" },
-}
+const AAC = { args: ["-c:a", "copy", "-f", "mp4"], mime: "audio/mp4", extension: "m4a" }
+const OPUS = { args: ["-c:a", "copy", "-f", "ogg"], mime: "audio/ogg", extension: "ogg" }
+const FLAC = { args: ["-c:a", "copy", "-f", "flac"], mime: "audio/flac", extension: "flac" }
+const WAV = { args: ["-c:a", "pcm_s16le", "-f", "wav"], mime: "audio/wav", extension: "wav" }
 const LOSSLESS = { args: ["-c:a", "flac", "-f", "flac"], mime: "audio/flac", extension: "flac" }
 
 export default {
@@ -62,10 +63,9 @@ export default {
 
           const chosen = input.stems.map((wanted) => pick(info, wanted))
           const session = await context.session.get({ sessionID: call.sessionID })
-          const gemini = session.model?.id.startsWith("gemini") ?? false
           const parts = await Promise.all(
             chosen.map(async (track) => {
-              const output = gemini ? (OUTPUTS[track.codec] ?? LOSSLESS) : LOSSLESS
+              const output = stemOutput(session.model?.id ?? "", track.codec, input)
               const audio = await extract(file, track.index, output.args, input, call.signal)
               return [
                 { type: "text" as const, text: `${track.name} (track ${track.index})${span(input)}` },
@@ -114,6 +114,19 @@ function pick(info: Awaited<ReturnType<typeof readTracks>>, wanted: string) {
   )
   if (found) return found
   throw new Error(`No stem "${wanted}". This file has: ${info.tracks.map((track) => track.name).join(", ")}`)
+}
+
+function stemOutput(model: string, codec: string, input: { start?: number; duration?: number }) {
+  const astra = /(?:^|\/)gpt-6\.3-astra(?:-|$)/.test(model)
+  if (!astra && !model.startsWith("gemini")) return LOSSLESS
+  if (codec === "aac") return AAC
+  if (codec === "opus") return OPUS
+  if (astra) return WAV
+
+  // Copying a FLAC slice keeps whole frames and the original STREAMINFO duration. A 1 s
+  // cut at 0.25 s in a 48 kHz stem decoded to 1.106 s. Re-encoding FLAC is lossless.
+  if (codec === "flac" && !input.start && input.duration === undefined) return FLAC
+  return LOSSLESS
 }
 
 async function extract(

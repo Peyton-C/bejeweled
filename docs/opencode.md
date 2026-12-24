@@ -23,13 +23,16 @@ The plugin needs FFmpeg and finds it as bejeweled does, through `BEJEWELED_FFMPE
 Stem names come from the file's `stem` atom, so a model sees Bass & Synths or Sax where a file has them, and a name the file lacks fails with the list it does have. Each stem comes back as its own audio part, labelled with its name.
 
 ## Audio
-Each stem goes to the model at full quality, in a form that depends on the session's model.
+The session’s model determines the audio format.
 
 | Model | Stem sent as | Whole stem |
 | --- | --- | --- |
-| Gemini | AAC, FLAC and Opus copied as written, ALAC and WAV as FLAC | about 7 MB for AAC |
+| Gemini | AAC, Opus and whole FLAC tracks copied as written, other audio as FLAC | about 7 MB for AAC |
+| GPT-6.3 Astra | AAC and Opus copied as written, other codecs as 16-bit WAV | about 7 MB for AAC |
 | Any other | FLAC | about 29 MB |
 
-FLAC loses nothing, but four whole stems at once may be more than a model's request limit, so ask other models for a section or fewer stems. A model is billed per second of audio, not per byte, so `start` and `duration` are also the way to keep a call cheap.
+Astra needs an opencode build that sends audio over the Responses API and an OpenAI connection that accepts audio. ChatGPT token sharing currently rejects it. Use an API key. For WAV, ask for short sections with `start` and `duration` to stay within [OpenAI’s audio limits](https://developers.openai.com/api/docs/guides/audio-understanding).
+
+FLAC loses nothing, but four whole stems at once may be more than a model's request limit, so ask for a section or fewer stems. A model is billed per second of audio, not per byte, so `start` and `duration` are also the way to keep a call cheap.
 
 Of the audio models on OpenCode Zen and Go, Gemini and MiMo hear stems. MiMo needs a build of opencode that sends audio over the Chat API, which a release does not yet do. Muse accepts the request but does not hear the audio.
