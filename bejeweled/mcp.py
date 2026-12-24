@@ -35,7 +35,7 @@ INSTRUCTIONS = (
     "real multitrack, and download_festival fetches one. separate_song splits a local "
     "audio file into stems with a separation model, which takes minutes and is less "
     "clean than real stems. Titles end in a marker for where the stems came from: (FN) "
-    "Festival, (RF), (HY) or (DE) a separation."
+    "Festival, (RF), (HY), (DE) or (DF) a separation."
 )
 
 TOOLS = [
@@ -89,7 +89,8 @@ TOOLS = [
                 "path": {"type": "string", "description": "The audio file, as a full path"},
                 "separator": {"type": "string", "enum": list(SEPARATORS),
                               "description": "roformer is the cleanest, demucs several times "
-                                             "faster. Default: the configured one, or roformer"},
+                                             "faster, deformer can take hours. Default: the "
+                                             "configured one, or roformer"},
                 "layout": {"type": "string", "enum": list(LAYOUTS),
                            "description": "Channel layout of a multichannel file, when the "
                                           "error says it cannot be told"},

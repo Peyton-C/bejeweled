@@ -48,9 +48,9 @@ def find_audio_separator(explicit: str | None = None) -> str:
     )
 
 
-def model_dir() -> str:
-    """Where models are kept. audio-separator's own default is under /tmp, which macOS
-    clears, and the models run to 700 MB and 900 MB, so they are cached properly."""
+def model_dir(tool: str = "audio-separator") -> str:
+    """Where a tool's models are kept. audio-separator's own default is under /tmp, which
+    macOS clears, and the models run to 700 MB and 900 MB, so they are cached properly."""
     explicit = os.environ.get("BEJEWELED_MODEL_DIR")
     if explicit:
         return os.path.expanduser(explicit)
@@ -60,7 +60,7 @@ def model_dir() -> str:
         base = os.path.expanduser("~/Library/Caches")
     else:
         base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    return os.path.join(base, "bejeweled", "audio-separator")
+    return os.path.join(base, "bejeweled", tool)
 
 
 def separate(exe: str, inputs: list[str], out_dir: str, model: str = STEMS_MODEL,

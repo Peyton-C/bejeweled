@@ -69,11 +69,12 @@ def build_parser() -> argparse.ArgumentParser:
                        help="channel layout of a multichannel file (default: by channel count)")
     p_sep.add_argument("--separator", choices=list(SEPARATORS),
                        help=f"what separates (default: {DEFAULT_SEPARATOR})")
-    p_sep.add_argument("--model", help="demucs model, for demucs and the hybrid "
-                                       "(default: htdemucs, htdemucs_ft for the hybrid)")
+    p_sep.add_argument("--model", help="demucs model, for demucs and the hybrid, or deformer_m or "
+                                       "deformer_s, for DeFormer (default: htdemucs, "
+                                       "htdemucs_ft for the hybrid, deformer_m)")
     p_sep.add_argument("--device",
-                       help="demucs's device: cpu, cuda or mps, ROCm counts as cuda (default: "
-                            "mps on Apple Silicon, otherwise whatever demucs picks)")
+                       help="the device for demucs or DeFormer: cpu, cuda or mps, ROCm counts "
+                            "as cuda (default: mps on Apple Silicon, otherwise their pick)")
     p_sep.add_argument("--suffix", help="appended to the title instead of a marker such as '(RF)'")
     p_sep.add_argument("--no-suffix", action="store_true", help="never append a suffix")
 
@@ -89,8 +90,8 @@ def build_parser() -> argparse.ArgumentParser:
                                          "mix's title tag, or the stems' title)")
     c_graft.add_argument("--separator", choices=list(SEPARATORS),
                          help=f"what separates the mix (default: {DEFAULT_SEPARATOR})")
-    c_graft.add_argument("--model", help="demucs model, for demucs and the hybrid")
-    c_graft.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    c_graft.add_argument("--model", help="the demucs or DeFormer model")
+    c_graft.add_argument("--device", help="the device for demucs or DeFormer: cpu, cuda or mps")
     c_graft.add_argument("--suffix", help="appended to the title instead of a marker "
                                           "such as '(+RF)'")
     c_graft.add_argument("--no-suffix", action="store_true", help="never append a suffix")
@@ -104,8 +105,8 @@ def build_parser() -> argparse.ArgumentParser:
                                        "mix's title tag, or its file name)")
     c_ext.add_argument("--separator", choices=list(SEPARATORS),
                        help=f"what separates what only the mix has (default: {DEFAULT_SEPARATOR})")
-    c_ext.add_argument("--model", help="demucs model, for demucs and the hybrid")
-    c_ext.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    c_ext.add_argument("--model", help="the demucs or DeFormer model")
+    c_ext.add_argument("--device", help="the device for demucs or DeFormer: cpu, cuda or mps")
     c_ext.add_argument("--suffix", help="appended to the title instead of a marker "
                                         "such as '(+RF)'")
     c_ext.add_argument("--no-suffix", action="store_true", help="never append a suffix")
@@ -120,8 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
                                        "title tag of the mix, or of the instrumental)")
     c_asm.add_argument("--separator", choices=list(SEPARATORS),
                        help=f"what separates (default: {DEFAULT_SEPARATOR})")
-    c_asm.add_argument("--model", help="demucs model, for demucs and the hybrid")
-    c_asm.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    c_asm.add_argument("--model", help="the demucs or DeFormer model")
+    c_asm.add_argument("--device", help="the device for demucs or DeFormer: cpu, cuda or mps")
     c_asm.add_argument("--suffix", help="appended to the title instead of a marker "
                                         "such as '(RF IN)'")
     c_asm.add_argument("--no-suffix", action="store_true", help="never append a suffix")

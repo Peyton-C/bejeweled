@@ -214,8 +214,8 @@ def test_the_marker_joins_one_the_stems_already_had(title, marker, carry, expect
 
 
 def test_each_separator_has_its_own_marker():
-    assert [combine.title_marker(s) for s in ("roformer", "hybrid", "demucs")] == [
-        "(+RF)", "(+HY)", "(+DE)"]
+    assert [combine.title_marker(s) for s in ("roformer", "hybrid", "demucs", "deformer")] == [
+        "(+RF)", "(+HY)", "(+DE)", "(+DF)"]
 
 
 # ----------------------------------------------------------------------------- job

@@ -24,9 +24,9 @@ Separating counts as bejeweled producing the audio. The song was the user's, but
 stems are a separation and must not pass for real stems, so `separate` marks by
 default. Each separator has its own letters, since two separators' stems of one song
 differ as much as two platforms' mixes: `RF` for roformer, `HY` for hybrid, `DE` for
-demucs. The input follows: `(RF)` from stereo, `(RF SR)` from surround, `(RF AT)` from
-Atmos. A marker names the input, never the output, and avoids wording that suggests
-generative AI.
+demucs, `DF` for deformer. The input follows: `(RF)` from stereo, `(RF SR)` from
+surround, `(RF AT)` from Atmos. A marker names the input, never the output, and avoids
+wording that suggests generative AI.
 
 A graft is mostly real stems with separated audio added, so its marker is the
 separator's letters after a plus, joined to any marker the stems already carried:

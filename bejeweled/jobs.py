@@ -233,6 +233,14 @@ def _separator(separator: str | None, cfg: dict) -> str:
     return separator
 
 
+def _model(model: str | None, cfg: dict, separator: str) -> str | None:
+    """The model asked for, or the configured one, which is a demucs model and no use
+    to DeFormer."""
+    if model or separator == "deformer":
+        return model
+    return cfg.get("separate", {}).get("model")
+
+
 def _separate_suffix(cfg: dict, layout: str, separator: str, suffix: str | None,
                      no_suffix: bool) -> str | None:
     from .sources import separate
@@ -285,7 +293,7 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
     separator = _separator(separator, cfg)
     stem_set = separate.separate(
         path, work, layout=layout, separator=separator,
-        model=model or sep_cfg.get("model"),
+        model=_model(model, cfg, separator),
         device=device or sep_cfg.get("device") or dm.default_device(),
         progress=progress,
     )
@@ -365,7 +373,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
 
         donor = separate.separate(
             mix, donor_dir, separator=separator,
-            model=model or sep_cfg.get("model"),
+            model=_model(model, cfg, separator),
             device=device or sep_cfg.get("device") or dm.default_device(),
             progress=progress,
         )
@@ -462,7 +470,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
             unpacked = []
         stem_set = combine.extend(
             given, mix, work, separator=separator,
-            model=model or sep_cfg.get("model"),
+            model=_model(model, cfg, separator),
             device=device or sep_cfg.get("device") or dm.default_device(),
             progress=progress, ffmpeg=ffmpeg,
         )
@@ -527,7 +535,7 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
 
     stem_set = combine.assemble(
         work, **given, separator=separator,
-        model=model or sep_cfg.get("model"),
+        model=_model(model, cfg, separator),
         device=device or sep_cfg.get("device") or dm.default_device(),
         progress=progress,
     )

@@ -19,7 +19,7 @@ uv run bejeweled --help
 
 FFmpeg is taken from your `PATH`. Set `BEJEWELED_FFMPEG` to override it.
 
-`bejeweled separate` also needs audio-separator, or demucs, neither of which is installed with bejeweled, see [Separation](docs/separate.md).
+`bejeweled separate` also needs audio-separator, demucs or DeFormer, none of which is installed with bejeweled, see [Separation](docs/separate.md).
 
 ## Use
 

@@ -10,7 +10,7 @@ claude mcp add bejeweled -- uv run --directory /path/to/bejeweled bejeweled mcp
 
 Add `--out <folder>` to choose where stem files go. Without it they go to `~/Music/bejeweled`.
 
-Downloading needs `keys.bin`, see [Fortnite Festival](festival.md). Separating needs audio-separator or demucs, see [Separation](separate.md).
+Downloading needs `keys.bin`, see [Fortnite Festival](festival.md). Separating needs audio-separator, demucs or DeFormer, see [Separation](separate.md).
 
 ## Files
 MCP has no way to send a file to a server, so bejeweled exchanges paths. The server runs on your machine: `separate_song` takes the path of an audio file, and every tool that writes a stem file returns its path, which an agent can hand to another local tool.

@@ -8,9 +8,12 @@ import textwrap
 
 import pytest
 
+from bejeweled import deformer as df
 from bejeweled import demucs as dm
 from bejeweled import ffmpeg as ff
+from bejeweled import jobs
 from bejeweled import roformer as rf
+from bejeweled.sources import local
 from bejeweled.sources import separate as sep
 
 
@@ -215,6 +218,41 @@ def fake_audio_separator(tmp_path, ffmpeg, monkeypatch):
     return str(script), log
 
 
+@pytest.fixture
+def fake_deformer(tmp_path, ffmpeg, monkeypatch):
+    """Stands in for the Python beside deformer-separate, which is what runs the
+    launcher: twelve stems at a twentieth of the input each, so two fifths of it is in
+    none of them."""
+    log = tmp_path / "df-argv.txt"
+    models = tmp_path / "models"
+    models.mkdir()
+    (models / f"{df.DEFAULT_MODEL}.pt").write_bytes(b"")
+    monkeypatch.setenv("BEJEWELED_MODEL_DIR", str(models))
+    exe = tmp_path / "deformer-separate"
+    exe.write_text("")
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    script = tmp_path / "python"
+    script.write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import os, subprocess, sys
+        assert os.path.basename(sys.argv[1]) == "deformer_run.py"
+        args = sys.argv[2:]
+        assert os.path.exists(args[args.index("--ckpt") + 1]), "no checkpoint"
+        open({str(log)!r}, "a").write(" ".join(args) + "\\n")
+        out = args[args.index("-o") + 1]
+        for path in args[:args.index("--ckpt")]:
+            track = os.path.join(out, os.path.splitext(os.path.basename(path))[0])
+            os.makedirs(track, exist_ok=True)
+            for stem in {list(df.STEM_NAMES)!r}:
+                subprocess.run([{ffmpeg!r}, "-v", "error", "-y", "-i", path, "-af",
+                                "volume=0.05", "-c:a", "pcm_f32le",
+                                os.path.join(track, stem + ".wav")], check=True)
+            print("\\r0%|\\r100%|", file=sys.stderr)
+    """))
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return str(exe), log
+
+
 def _render(ffmpeg, path, channels, layout=None):
     """Independent noise on every channel, so any misrouting shows up."""
     inputs = []
@@ -363,6 +401,71 @@ def test_hybrid_puts_what_demucs_hears_as_voice_back_with_the_vocals(
     assert stem_set.names() == ["Bass", "Drums", "Other", "Vocals"]
     assert "-n htdemucs_ft" in log.read_text(), "the hybrid defaults to htdemucs_ft"
     assert _residual_db(ffmpeg, [s.path for s in stem_set.stems], stem_set.master) < -120
+
+
+def test_deformer_keeps_what_none_of_its_stems_took_as_other(ffmpeg, fake_deformer, tmp_path):
+    exe, log = fake_deformer
+    render = _render(ffmpeg, tmp_path / "Song.wav", 16)
+    seen = []
+    stem_set = sep.separate(render, str(tmp_path / "work"), separator="deformer", device="cpu",
+                            ffmpeg=ffmpeg, deformer=exe,
+                            progress=lambda done, total: seen.append(done * 100 // total))
+
+    assert stem_set.names() == [*df.STEM_NAMES.values(), "Other"]
+    assert stem_set.extra["separator"] == "deformer"
+    assert stem_set.source.startswith("deformer_m")
+    paths = [s.path for s in stem_set.stems]
+    assert _residual_db(ffmpeg, paths, stem_set.master) < -120
+    # The stand-in left two fifths of it out, so without Other they fall well short
+    assert _residual_db(ffmpeg, paths[:-1], stem_set.master) > -20
+    assert sorted(os.listdir(tmp_path / "work")) == sorted(
+        [os.path.basename(p) for p in paths] + ["Master.wav"])
+
+    argv = log.read_text().splitlines()
+    assert len(argv) == 1, "all groups go to one invocation"
+    assert "--device cpu" in argv[0]
+    assert seen[0] == 0 and seen[-1] == 100 and seen == sorted(seen)
+
+
+def test_deformer_stems_fold_to_the_ni_slots(ffmpeg, fake_deformer, tmp_path):
+    exe, _ = fake_deformer
+    song = _render(ffmpeg, tmp_path / "song.wav", 2, "stereo")
+    stem_set = sep.separate(song, str(tmp_path / "work"), separator="deformer",
+                            ffmpeg=ffmpeg, deformer=exe)
+    groups = stem_set.to_ni_slots(sep.NI_MERGE).extra["ni_groups"]
+    assert {slot: len(stems) for slot, stems in groups.items()} == {
+        "Drums": 1, "Bass": 1, "Other": 10, "Vocals": 1}
+
+
+def test_deformer_stems_convert_back_to_the_same_slots():
+    """`--format files` writes them by name, and `convert` slots a folder by its names."""
+    for name in [*df.STEM_NAMES.values(), df.REMAINDER]:
+        slot = local._slot_by_words(local._words(name)) or "Other"
+        assert slot == sep.NI_MERGE.get(name, name)
+
+
+def test_a_demucs_model_in_the_config_is_not_given_to_deformer():
+    configured = {"separate": {"model": "htdemucs_ft"}}
+    assert jobs._model(None, configured, "deformer") is None
+    assert jobs._model("deformer_s", configured, "deformer") == "deformer_s"
+    assert jobs._model(None, configured, "demucs") == "htdemucs_ft"
+
+
+def test_a_wrong_deformer_download_is_not_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv("BEJEWELED_MODEL_DIR", str(tmp_path / "models"))
+    served = tmp_path / "served.pt"
+    served.write_bytes(b"not the model")
+    monkeypatch.setattr(df, "MODEL_URL", served.as_uri())
+    with pytest.raises(df.DeformerError, match="did not download whole"):
+        df._checkpoint()
+    assert os.listdir(tmp_path / "models") == []
+
+
+def test_missing_deformer_says_how_to_install_it(monkeypatch):
+    monkeypatch.delenv("BEJEWELED_DEFORMER", raising=False)
+    monkeypatch.setattr(df.shutil, "which", lambda name: None)
+    with pytest.raises(df.DeformerError, match="uv tool install.*facebookresearch/DeFormer"):
+        df.find_deformer()
 
 
 def test_missing_audio_separator_says_how_to_install_it(ffmpeg, monkeypatch, tmp_path):

@@ -158,7 +158,7 @@ CONTEXT_SECONDS = 5.0
 STEM_GAIN_RANGE_DB = 6.0
 
 # Separated stems a set has no slot for go here, the guitar into Festival's Lead
-SEPARATED_INTO = {"Guitar": "Lead"}
+SEPARATED_INTO = {"Guitar": "Lead", "Acoustic Guitar": "Lead", "Electric Guitar": "Lead"}
 
 # What an assembly can be given, the mix first since everything is lined up to it
 PARTS = ("mix", "instrumental", "acapella")

@@ -81,19 +81,19 @@ Pass `--title` to a graft when the two versions are named differently, as a clea
 ## Title marker
 Part of the vocal is a separation, so bejeweled marks the title to keep the file from passing for real stems of the explicit release. The separator's letters follow a plus, and join a marker the stems already carried.
 
-| Stems | roformer | hybrid | demucs |
-| --- | --- | --- | --- |
-| Unmarked | `(+RF)` | `(+HY)` | `(+DE)` |
-| Marked `(FN)` | `(FN +RF)` | `(FN +HY)` | `(FN +DE)` |
+| Stems | roformer | hybrid | demucs | deformer |
+| --- | --- | --- | --- | --- |
+| Unmarked | `(+RF)` | `(+HY)` | `(+DE)` | `(+DF)` |
+| Marked `(FN)` | `(FN +RF)` | `(FN +HY)` | `(FN +DE)` | `(FN +DF)` |
 
 An extension that separated anything is marked the same way, `(+RF)` or `(FN +RF)`. One that separated nothing is the real stems cut to another edit, and keeps only the marker the stems had.
 
 An assembly is still a separation, so it is marked as one, with letters for the parts that helped: `AC` for an acapella and `IN` for an instrumental.
 
-| Given | roformer | hybrid | demucs |
-| --- | --- | --- | --- |
-| Mix and instrumental | `(RF IN)` | `(HY IN)` | `(DE IN)` |
-| Mix and acapella | `(RF AC)` | `(HY AC)` | `(DE AC)` |
-| Instrumental and acapella, with or without the mix | `(RF AC IN)` | `(HY AC IN)` | `(DE AC IN)` |
+| Given | roformer | hybrid | demucs | deformer |
+| --- | --- | --- | --- | --- |
+| Mix and instrumental | `(RF IN)` | `(HY IN)` | `(DE IN)` | `(DF IN)` |
+| Mix and acapella | `(RF AC)` | `(HY AC)` | `(DE AC)` | `(DF AC)` |
+| Instrumental and acapella, with or without the mix | `(RF AC IN)` | `(HY AC IN)` | `(DE AC IN)` | `(DF AC IN)` |
 
 Pass `--suffix` to change it, or `--no-suffix` to drop it, and set `mark_titles = false` under `[combine]` to turn it off entirely.
