@@ -22,7 +22,7 @@ A folder is read one level deep. In a batch a file that fails is reported and sk
 
 Against real stems of ten Atmos songs, roformer was the cleanest on average and on nine of the ten, most of all on drums. hybrid was a little less clean, but the only one that never did worse than demucs. demucs is several times faster than either.
 
-DeFormer splits a song into twelve stems rather than six or four, and has not been compared with the others yet. It is by far the slowest. On Apple Silicon expect well over an hour for a four minute stereo song, or about half an hour with `--model deformer_s`, a smaller and slightly less clean model. An Atmos render takes four times as long. Meta licenses the code and the models for non-commercial use only.
+DeFormer splits a song into twelve stems rather than six or four. Tested on short sections only, it was on average cleaner than demucs but less clean than roformer, from both stereo and Atmos, so its extra stems are the main reason to choose it. It is by far the slowest. On Apple Silicon expect well over an hour for a four minute stereo song, or about half an hour with `--model deformer_s`, a smaller and slightly less clean model. An Atmos render takes four times as long. Meta licenses the code and the models for non-commercial use only.
 
 | 202 s Atmos render | roformer | demucs |
 | --- | --- | --- |
