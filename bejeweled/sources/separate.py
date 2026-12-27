@@ -246,7 +246,8 @@ def _extract_cover(ffmpeg: str, path: str, info: dict, out_dir: str) -> str | No
 def separate(path: str, work_dir: str, layout: str | None = None,
              separator: str = DEFAULT_SEPARATOR, model: str | None = None,
              device: str | None = None, progress=None, ffmpeg: str | None = None,
-             demucs: str | None = None, audio_separator: str | None = None) -> StemSet:
+             demucs: str | None = None, audio_separator: str | None = None,
+             session: rf.Session | None = None) -> StemSet:
     """Separate one mixed file into a StemSet, with the stems written to `work_dir`.
 
     `model` is the demucs model, used by demucs and by the second half of the hybrid,
@@ -265,7 +266,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     if separator != "roformer":
         demucs = dm.find_demucs(demucs)
         model = model or DEFAULT_MODELS[separator]
-    if separator != "demucs":
+    if separator != "demucs" and session is None:
         audio_separator = rf.find_audio_separator(audio_separator)
 
     info = ff.probe(ffmpeg, path)
@@ -288,7 +289,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
 
         separated = _run_separator(separator, list(submixes.values()),
                                    os.path.join(scratch, "sep"), model, device, progress,
-                                   ffmpeg, demucs, audio_separator)
+                                   ffmpeg, demucs, audio_separator, session=session)
 
         stem_names = list(separated[submixes[next(iter(plan))]])
         stem_outputs = []
@@ -377,10 +378,12 @@ def _fold_submixes(ffmpeg: str, path: str, stream_index: int, layout: str,
 
 
 def _run_separator(separator, inputs, out_dir, model, device, progress,
-                   ffmpeg, demucs, audio_separator) -> dict[str, dict[str, list[str]]]:
+                   ffmpeg, demucs, audio_separator, session: rf.Session | None = None
+                   ) -> dict[str, dict[str, list[str]]]:
     """{input: {stem name: [paths that sum to that stem]}} from one separator."""
     if separator == "roformer":
-        found = rf.separate(audio_separator, inputs, out_dir, rf.STEMS_MODEL, ffmpeg, progress)
+        found = (session.separate(inputs, out_dir, progress) if session is not None
+                 else rf.separate(audio_separator, inputs, out_dir, rf.STEMS_MODEL, ffmpeg, progress))
         return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
     if separator == "demucs":
         found = dm.separate(demucs, inputs, out_dir, model, device, progress)
@@ -393,8 +396,10 @@ def _run_separator(separator, inputs, out_dir, model, device, progress,
         return lambda done, total, *stage: (
             progress(done, total, *stage) if stage else progress(offset * total + done, 2 * total))
 
-    voc = rf.separate(audio_separator, inputs, os.path.join(out_dir, "vocals"),
-                      rf.VOCALS_MODEL, ffmpeg, half(0))
+    voc = (session.separate(inputs, os.path.join(out_dir, "vocals"), half(0))
+           if session is not None
+           else rf.separate(audio_separator, inputs, os.path.join(out_dir, "vocals"),
+                            rf.VOCALS_MODEL, ffmpeg, half(0)))
     rest_of = {p: next(v for k, v in stems.items() if k != "vocals") for p, stems in voc.items()}
     rest = dm.separate(demucs, list(rest_of.values()), os.path.join(out_dir, "rest"),
                        model, device, half(1))

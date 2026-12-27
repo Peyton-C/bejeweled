@@ -439,3 +439,34 @@ def test_progress_spans_every_input(tmp_path):
     seen = []
     dm.run([str(script)], lambda done, total: seen.append(done * 100 // total), tracks=2)
     assert seen == [0, 25, 50, 50, 75, 100]
+
+
+def test_separate_batch_pipelines_and_skips_bad_files(ffmpeg, fake_audio_separator, tmp_path, monkeypatch):
+    """A batch writes every valid file, carries on past a bad one, and leaves no temp dirs."""
+    from bejeweled import jobs
+    from bejeweled.writers import ni_stem
+
+    exe, _ = fake_audio_separator
+    monkeypatch.setenv("BEJEWELED_AUDIO_SEPARATOR", exe)
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(tmp_path / "config.toml"))
+
+    song_a = _render(ffmpeg, tmp_path / "Alpha.wav", 2, "stereo")
+    song_b = _render(ffmpeg, tmp_path / "Beta.wav", 2, "stereo")
+    missing = str(tmp_path / "Missing.wav")
+    out_dir = tmp_path / "out"
+
+    done, failed = [], []
+    results = jobs.separate_batch(
+        [song_a, missing, song_b], str(out_dir), {"metadata": {"find_cover": False}},
+        on_done=lambda i, n, p, w: done.append((p, w.path)),
+        on_error=lambda i, n, p, e: failed.append((p, e)),
+    )
+
+    assert len(results) == 3
+    assert len(done) == 2
+    assert [p for p, _ in failed] == [missing]
+    written_files = sorted(os.listdir(out_dir))
+    assert written_files == ["Alpha (RF).stem.mp4", "Beta (RF).stem.mp4"]
+    for name in written_files:
+        assert ni_stem.read_metadata(str(out_dir / name))["version"] == 1
+

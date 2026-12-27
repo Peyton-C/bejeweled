@@ -1168,54 +1168,205 @@ def separated_output(path: str, out_dir: str, cfg: dict, separator: str | None =
     return os.path.join(os.path.abspath(out_dir), f"{safe(title)}.stem.mp4")
 
 
-def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None = None,
-                  layout: str | None = None, model: str | None = None,
-                  device: str | None = None, suffix: str | None = None,
-                  no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
-                  palette: str | None = None, engine_library: str | None = None,
-                  engine_key: str | None = None, progress=None,
-                  analyze: bool | None = None) -> Written:
+def _separate_stage(path: str, out_dir: str, cfg: dict, *, separator: str, fmt: str,
+                    layout: str | None = None, model: str | None = None,
+                    device: str | None = None, suffix: str | None = None,
+                    no_suffix: bool = False, progress=None, session=None
+                    ) -> tuple[StemSet, str, bool]:
+    """Run only the separation step for one file, returning `(stem_set, work, is_temp)`."""
+    import tempfile
+
     from . import demucs as dm
     from .sources import separate
 
-    fmt = _format(fmt, cfg)
-    target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
-    out_dir = os.path.abspath(out_dir)
     base = os.path.splitext(os.path.basename(path))[0]
-    work = os.path.join(out_dir, f"{safe(base)} - stems")
+    if fmt == "files":
+        work = os.path.join(out_dir, f"{safe(base)} - stems")
+        is_temp = False
+    else:
+        os.makedirs(out_dir, exist_ok=True)
+        work = tempfile.mkdtemp(prefix=f".bejeweled-{safe(base)}-", dir=out_dir)
+        is_temp = True
 
-    separator = _separator(separator, cfg)
-    stem_set = separate.separate(
-        path, work, layout=layout, separator=separator,
-        model=model or sep_cfg.get("model"),
-        device=device or sep_cfg.get("device") or dm.default_device(),
-        progress=progress,
-    )
+    try:
+        stem_set = separate.separate(
+            path, work, layout=layout, separator=separator,
+            model=model or sep_cfg.get("model"),
+            device=device or sep_cfg.get("device") or dm.default_device(),
+            progress=progress, session=session,
+        )
+    except BaseException:
+        if is_temp:
+            import shutil
+            shutil.rmtree(work, ignore_errors=True)
+        raise
 
     marker = _separate_suffix(cfg, stem_set.extra["layout"], separator, suffix, no_suffix)
     if marker:
         stem_set.title = f"{stem_set.title} {marker}"
     if cfg.get("metadata", {}).get("write_comment", True):
         stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
+    return stem_set, work, is_temp
+
+
+def _finish_separate(path: str, out_dir: str, work: str, is_temp: bool, stem_set: StemSet,
+                     fmt: str, target, cfg: dict, *, codec: str | None = None,
+                     palette: str | None = None, analyze: bool | None = None,
+                     parallel_ni: bool = True) -> Written:
+    """Encode, register and clean up after `_separate_stage`."""
+    import shutil
+
+    from .sources import separate
 
     if fmt == "files":
         return Written(work, stem_set)
 
-    with engine_encode(stem_set, target, separate.NI_MERGE) as finish_engine:
-        out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette, analyze)
-        stems = finish_engine(out_path)
-    written = [s.path for s in stem_set.stems] + [stem_set.cover]
-    if stem_set.master != os.path.abspath(path):
-        written.append(stem_set.master)
-    for leftover in written:
-        if leftover and os.path.exists(leftover):
-            os.remove(leftover)
-    # An earlier --format files run into the same folder may have left stems this one
-    # did not write, such as a RoFormer's Guitar and Piano, which are not ours to delete
-    if not os.listdir(work):
-        os.rmdir(work)
+    try:
+        with engine_encode(stem_set, target, separate.NI_MERGE) as finish_engine:
+            out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette,
+                                 analyze, parallel=parallel_ni)
+            stems = finish_engine(out_path)
+    finally:
+        if is_temp:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            written = [s.path for s in stem_set.stems] + [stem_set.cover]
+            if stem_set.master != os.path.abspath(path):
+                written.append(stem_set.master)
+            for leftover in written:
+                if leftover and os.path.exists(leftover):
+                    os.remove(leftover)
+            if os.path.isdir(work) and not os.listdir(work):
+                os.rmdir(work)
     return Written(out_path, stem_set, stems)
+
+
+def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None = None,
+                  layout: str | None = None, model: str | None = None,
+                  device: str | None = None, suffix: str | None = None,
+                  no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
+                  palette: str | None = None, engine_library: str | None = None,
+                  engine_key: str | None = None, progress=None,
+                  analyze: bool | None = None, session=None) -> Written:
+    fmt = _format(fmt, cfg)
+    target = engine_target(fmt, cfg, engine_library, engine_key)
+    out_dir = os.path.abspath(out_dir)
+    separator = _separator(separator, cfg)
+    stem_set, work, is_temp = _separate_stage(
+        path, out_dir, cfg, separator=separator, fmt=fmt, layout=layout, model=model,
+        device=device, suffix=suffix, no_suffix=no_suffix, progress=progress,
+        session=session,
+    )
+    return _finish_separate(
+        path, out_dir, work, is_temp, stem_set, fmt, target, cfg,
+        codec=codec, palette=palette, analyze=analyze,
+    )
+
+
+def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
+                   separator: str | None = None, layout: str | None = None,
+                   model: str | None = None, device: str | None = None,
+                   suffix: str | None = None, no_suffix: bool = False,
+                   fmt: str | None = None, codec: str | None = None,
+                   palette: str | None = None, engine_library: str | None = None,
+                   engine_key: str | None = None, analyze: bool | None = None,
+                   on_start=None, on_done=None, on_error=None,
+                   progress_factory=None) -> list[tuple[str, Written | Exception]]:
+    """Separate a batch with a warm RoFormer worker and overlapped CPU encoding.
+
+    Each track separates sequentially on the GPU while finished tracks encode, tag and
+    optionally run CPU analysis in a bounded background pool. A failed file is reported
+    via `on_error` and skipped so the rest of the batch finishes.
+    """
+    from contextlib import ExitStack
+
+    from . import demucs as dm
+    from . import ffmpeg as ff
+    from . import roformer as rf
+
+    fmt = _format(fmt, cfg)
+    target = engine_target(fmt, cfg, engine_library, engine_key)
+    out_dir = os.path.abspath(out_dir)
+    separator = _separator(separator, cfg)
+
+    # Resolve tools upfront so a missing binary fails before starting the batch
+    ffmpeg = ff.find_ffmpeg()
+    if separator != "roformer":
+        dm.find_demucs()
+    audio_separator = rf.find_audio_separator() if separator != "demucs" else None
+
+    do_analyze = (cfg.get("analyze", {}).get("on_write", False) if analyze is None else analyze)
+    analyze_on_gpu = do_analyze and cfg.get("analyze", {}).get("device", "cpu") != "cpu"
+    # Overlap CPU encoding with the next GPU pass unless analysis also wants the GPU
+    overlap_encode = fmt != "files" and len(paths) > 1 and not analyze_on_gpu
+    encode_workers = 2 if (os.cpu_count() or 1) >= 6 else 1
+    parallel_ni = (os.cpu_count() or 1) >= 6
+
+    results: list[tuple[str, Written | Exception] | None] = [None] * len(paths)
+    in_flight = threading.Semaphore(encode_workers + 1)
+
+    with ExitStack() as stack:
+        session = None
+        if audio_separator is not None:
+            rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
+            session = stack.enter_context(rf.Session(audio_separator, rf_model, ffmpeg=ffmpeg))
+
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=encode_workers)) if overlap_encode else None
+        futures = []
+
+        def _run_finish(idx: int, path: str, work: str, is_temp: bool, stem_set: StemSet) -> None:
+            try:
+                written = _finish_separate(
+                    path, out_dir, work, is_temp, stem_set, fmt, target, cfg,
+                    codec=codec, palette=palette, analyze=analyze, parallel_ni=parallel_ni,
+                )
+            except (ff.FFmpegError, dm.DemucsError, ValueError, RuntimeError, FileNotFoundError) as exc:
+                results[idx] = (path, exc)
+                if on_error:
+                    on_error(idx + 1, len(paths), path, exc)
+            else:
+                results[idx] = (path, written)
+                if on_done:
+                    on_done(idx + 1, len(paths), path, written)
+            finally:
+                if overlap_encode:
+                    in_flight.release()
+
+        try:
+            for idx, path in enumerate(paths):
+                if overlap_encode:
+                    in_flight.acquire()
+                if on_start:
+                    on_start(idx + 1, len(paths), path)
+                progress = progress_factory(idx + 1, len(paths), path) if progress_factory else None
+                try:
+                    stem_set, work, is_temp = _separate_stage(
+                        path, out_dir, cfg, separator=separator, fmt=fmt, layout=layout,
+                        model=model, device=device, suffix=suffix, no_suffix=no_suffix,
+                        progress=progress, session=session,
+                    )
+                except (ff.FFmpegError, dm.DemucsError, ValueError, RuntimeError, FileNotFoundError) as exc:
+                    if overlap_encode:
+                        in_flight.release()
+                    results[idx] = (path, exc)
+                    if on_error:
+                        on_error(idx + 1, len(paths), path, exc)
+                    continue
+
+                if pool is not None:
+                    futures.append(pool.submit(_run_finish, idx, path, work, is_temp, stem_set))
+                else:
+                    _run_finish(idx, path, work, is_temp, stem_set)
+
+            for fut in futures:
+                fut.result()
+        except BaseException:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+            raise
+
+    return [r for r in results if r is not None]
 
 
 # --------------------------------------------------------------------------- combine

@@ -402,15 +402,67 @@ def _separate(args) -> int:
     if len(files) == 1:
         return _separate_one(files[0], args, cfg)
 
-    # A batch carries on past a bad file rather than losing the rest of the run
+    # A batch keeps one RoFormer worker warm and overlaps CPU encoding with the next
+    # separation, carrying on past a bad file rather than losing the rest of the run
+    import threading
+
+    print_lock = threading.Lock()
+    progress_open = [False]
+
+    def _clear_progress() -> None:
+        if progress_open[0]:
+            print()
+            progress_open[0] = False
+
+    def on_start(number, total, path):
+        with print_lock:
+            _clear_progress()
+            print(f"[{number}/{total}] {os.path.basename(path)}", flush=True)
+
+    def progress_factory(number, total, path):
+        last = [None]
+
+        def progress(done, span, stage="separating"):
+            if not span:
+                return
+            percent = done * 100 // span
+            if (stage, percent) != last[0]:
+                with print_lock:
+                    if last[0] and last[0][0] != stage:
+                        print()
+                    last[0] = (stage, percent)
+                    print(f"\r  {stage} {percent}%", end="", flush=True)
+                    progress_open[0] = True
+
+        return progress
+
+    def on_done(number, total, path, written):
+        with print_lock:
+            _clear_progress()
+            layout = written.stem_set.extra["layout"]
+            groups = written.stem_set.extra["groups"]
+            if len(groups) > 1:
+                print(f"  read as {layout}, separated in {len(groups)} groups: {', '.join(groups)}")
+            _report(written)
+
     failed = []
-    for number, path in enumerate(files, 1):
-        print(f"[{number}/{len(files)}] {os.path.basename(path)}")
-        try:
-            _separate_one(path, args, cfg)
-        except (FFmpegError, DemucsError, ValueError, RuntimeError, FileNotFoundError) as e:
-            print(f"\n  error: {e}", file=sys.stderr)
+
+    def on_error(number, total, path, exc):
+        with print_lock:
+            _clear_progress()
+            print(f"  error ({os.path.basename(path)}): {exc}", file=sys.stderr)
             failed.append(path)
+
+    jobs.separate_batch(
+        files, args.out, cfg, separator=args.separator, layout=args.layout,
+        model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
+        fmt=args.format, codec=args.codec, palette=args.palette,
+        engine_library=args.engine_library, engine_key=args.engine_key,
+        analyze=args.analyze, on_start=on_start, on_done=on_done, on_error=on_error,
+        progress_factory=progress_factory,
+    )
+    with print_lock:
+        _clear_progress()
     if failed:
         print(f"\n{len(failed)} of {len(files)} failed:", file=sys.stderr)
         for path in failed:

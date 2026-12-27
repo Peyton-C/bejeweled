@@ -5,9 +5,14 @@ the separate source needs it.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import selectors
+import shlex
 import shutil
+import signal
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 from . import demucs as dm
@@ -151,6 +156,182 @@ def separate(exe: str, inputs: list[str], out_dir: str, model: str = STEMS_MODEL
         with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(scale_out, to_restore))
     return found
+
+
+def _worker_python(exe: str) -> str | None:
+    """Python interpreter for an audio-separator entrypoint, or None if not one."""
+    if os.name == "nt":
+        return None
+    resolved = shutil.which(exe)
+    if not resolved or not os.path.isfile(resolved):
+        return None
+    try:
+        with open(resolved, "r", encoding="utf-8", errors="replace") as f:
+            head = [f.readline() for _ in range(12)]
+    except OSError:
+        return None
+    if not head or not head[0].startswith("#!"):
+        return None
+    if not any("audio_separator" in line for line in head[1:]):
+        return None
+    shebang = shlex.split(head[0][2:].strip())
+    if not shebang:
+        return None
+    if os.path.basename(shebang[0]) == "env" and len(shebang) >= 2:
+        python = shutil.which(shebang[1])
+    else:
+        python = shebang[0]
+    if python and os.path.isfile(python) and os.access(python, os.X_OK):
+        return python
+    return None
+
+
+class Session:
+    """Keep one audio-separator process alive with a loaded, compiled model across jobs.
+
+    Avoids repeating the ~8 to 12 s ROCm PyTorch import, checkpoint load and
+    torch.compile init on every track in a batch. Falls back to spawning the CLI when
+    `exe` is not a Python audio-separator entrypoint (such as a test stand-in).
+    """
+
+    def __init__(self, exe: str, model: str = STEMS_MODEL, ffmpeg: str | None = None):
+        self.exe = exe
+        self.model = model
+        self.ffmpeg = ffmpeg
+        self._python = _worker_python(exe)
+        self._proc: subprocess.Popen | None = None
+        self._stdout_buf = b""
+        self._stderr_buf = b""
+
+    def __enter__(self) -> Session:
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.write(b'{"cmd":"quit"}\n')
+                proc.stdin.flush()
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def _start(self, progress=None) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        models = model_dir()
+        os.makedirs(models, exist_ok=True)
+        if not os.path.exists(os.path.join(models, self.model)):
+            download = (lambda done, total: progress(done, total, "downloading model")) if progress else None
+            dm.run([self.exe, "--download_model_only", "-m", self.model, "--model_file_dir", models],
+                   download, env=dm.environment(), name="audio-separator", error=AudioSeparatorError)
+        worker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_roformer_worker.py")
+        cmd = [
+            self._python, "-u", worker,
+            "--model", self.model,
+            "--model-dir", models,
+            "--sample-rate", str(SAMPLE_RATE),
+            "--headroom-peak", str(_HEADROOM_PEAK),
+        ]
+        self._stdout_buf = b""
+        self._stderr_buf = b""
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dm.environment(),
+        )
+        ready = self._read_response(tracks=1, progress=None)
+        if not ready.get("ready"):
+            self.close()
+            raise AudioSeparatorError(ready.get("error") or "audio-separator worker failed to start")
+        return self._proc
+
+    def _read_response(self, tracks: int, progress) -> dict:
+        proc = self._proc
+        assert proc is not None and proc.stdout is not None and proc.stderr is not None
+        out_fd = proc.stdout.fileno()
+        err_fd = proc.stderr.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(out_fd, selectors.EVENT_READ, "out")
+        sel.register(err_fd, selectors.EVENT_READ, "err")
+        tail: list[str] = []
+        finished, last = 0, 0
+        try:
+            while sel.get_map():
+                for key, _ in sel.select():
+                    chunk = os.read(key.fd, 4096)
+                    if key.data == "err":
+                        if not chunk:
+                            sel.unregister(key.fd)
+                            continue
+                        *lines, self._stderr_buf = re.split(rb"[\r\n]", self._stderr_buf + chunk)
+                        for raw in lines:
+                            line = raw.decode("utf-8", "replace").strip()
+                            if not line:
+                                continue
+                            match = dm._PERCENT.search(line)
+                            if match:
+                                percent = int(match.group(1))
+                                if percent < last:
+                                    finished += 1
+                                last = percent
+                                if progress:
+                                    progress(min(finished, tracks - 1) * 100 + percent, tracks * 100)
+                            else:
+                                tail = (tail + [line])[-12:]
+                    else:
+                        if not chunk:
+                            sel.unregister(key.fd)
+                            continue
+                        self._stdout_buf += chunk
+                        if b"\n" in self._stdout_buf:
+                            raw_line, self._stdout_buf = self._stdout_buf.split(b"\n", 1)
+                            return json.loads(raw_line.decode("utf-8"))
+        finally:
+            sel.close()
+
+        code = proc.wait()
+        self._proc = None
+        if code < 0:
+            try:
+                sig = signal.Signals(-code).name
+            except ValueError:
+                sig = f"signal {-code}"
+            hint = (", which usually means the system ran out of memory. Run one "
+                    "separation at a time" if -code == signal.SIGKILL else "")
+            raise AudioSeparatorError(f"audio-separator was stopped by {sig}{hint}")
+        raise AudioSeparatorError("\n".join(tail + [f"audio-separator exited with status {code}"]))
+
+    def separate(self, inputs: list[str], out_dir: str, progress=None) -> dict[str, dict[str, str]]:
+        if self._python is None:
+            return separate(self.exe, inputs, out_dir, self.model, self.ffmpeg, progress)
+        proc = self._start(progress)
+        assert proc.stdin is not None
+        req = json.dumps({"cmd": "separate", "inputs": list(inputs), "out_dir": out_dir}) + "\n"
+        try:
+            proc.stdin.write(req.encode("utf-8"))
+            proc.stdin.flush()
+        except OSError as exc:
+            self.close()
+            raise AudioSeparatorError(f"audio-separator worker closed unexpectedly: {exc}") from exc
+        resp = self._read_response(tracks=len(inputs), progress=progress)
+        if not resp.get("ok"):
+            raise AudioSeparatorError(resp.get("error") or "audio-separator worker failed")
+        return resp["stems"]
 
 
 def _peak(ffmpeg: str, path: str) -> float:
