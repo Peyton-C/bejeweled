@@ -83,12 +83,14 @@ def write_ni(stem_set: StemSet, out_path: str, cfg: dict, *, merge=None, codec=N
 
 # --------------------------------------------------------------------------- analyze
 
-# Where bejeweled keeps the grids, sections and lyrics it writes to a file
+# Where bejeweled keeps the grids, sections, lyrics and provenance it writes to a file
 BEJEWELED_MEAN = "bejeweled"
 GRIDS_TAG = "grids"
 GRIDS_KEPT = 8
 SECTIONS_TAG = "sections"
 LYRICS_TAG = "lyrics"
+PROVENANCE_TAG = "provenance"
+PROVENANCE_TAG_VERSION = 1
 
 
 @dataclass
@@ -367,11 +369,16 @@ def detect_provenance(
     mix_stream: int | None = None,
     start: float | None = None,
     duration: float | None = None,
+    write: bool = False,
     ffmpeg: str | None = None,
 ) -> dict:
-    """Run read-only stem separation detection via `pcmusic.provenance`.
+    """Run stem separation detection via `pcmusic.provenance`.
 
-    Dispatches by input shape without touching any input file:
+    Read-only by default; pass `write=True` on a single MP4 file (with at most one
+    reference mix) to store a compact provenance summary in its `bejeweled:provenance`
+    MP4 tag.
+
+    Dispatches by input shape:
     - one container with `streams=(a, b)` -> `analyze_muxed_pair`
     - one `.stem.mp4` (or MP4 with a NI stem box or five audio streams) -> `analyze_stem_file`
     - one single-stream candidate audio file + reference mix(es) -> `analyze_standalone`
@@ -405,6 +412,12 @@ def detect_provenance(
         ref_list = [_resolve_existing(r) for r in references]
 
     start, duration = _validate_excerpt(start, duration)
+
+    if write:
+        if len(resolved) != 1 or not resolved[0].lower().endswith((".mp4", ".m4a")):
+            raise ValueError("--write only writes provenance metadata to a single MP4 file")
+        if len(ref_list) > 1:
+            raise ValueError("--write takes at most one reference mix")
 
     if streams is not None:
         if len(resolved) != 1:
@@ -522,7 +535,158 @@ def detect_provenance(
                 ))
 
     docs = [provenance.check(r.to_dict()) for r in results]
+    if write:
+        scope = "full" if start is None and duration is None else "excerpt"
+        write_provenance_tag(resolved[0], docs[0], subject="stems", scope=scope)
     return docs[0] if len(docs) == 1 else {"results": docs}
+
+
+def _pcmusic_version() -> str:
+    """Installed `pcmusic` version, including short VCS commit id when present."""
+    import json
+    from importlib.metadata import PackageNotFoundError, distribution
+
+    try:
+        dist = distribution("pcmusic")
+    except PackageNotFoundError:
+        return "unknown"
+    ver = dist.version
+    raw = dist.read_text("direct_url.json")
+    if raw:
+        try:
+            commit = (json.loads(raw).get("vcs_info") or {}).get("commit_id")
+            if isinstance(commit, str) and commit:
+                return f"{ver}+{commit[:7]}"
+        except ValueError:
+            pass
+    return ver
+
+
+def should_write_provenance(cfg: dict | None = None) -> bool:
+    """Whether to store provenance verdicts in newly written MP4 files."""
+    return bool((cfg or {}).get("metadata", {}).get("write_provenance", True))
+
+
+def provenance_tag_data(doc: dict, *, subject: str = "stems",
+                        scope: str | None = None) -> dict:
+    """Compact, path-free provenance summary stored in the `bejeweled:provenance` MP4 tag."""
+    mode = doc.get("mode")
+    verdict = doc.get("verdict")
+    data: dict = {
+        "version": PROVENANCE_TAG_VERSION,
+        "bejeweled": __version__,
+        "pcmusic": _pcmusic_version(),
+        "estimator": doc.get("estimator_version"),
+        "subject": subject,
+        "mode": mode,
+        "scope": scope,
+        "verdict": verdict,
+        "reason_codes": list(doc.get("reason_codes") or []),
+    }
+
+    ref = doc.get("reference")
+    if isinstance(ref, dict) and (
+        ref.get("excerpt_start") is not None or ref.get("excerpt_duration") is not None
+    ):
+        data["excerpt"] = {
+            "start": ref.get("excerpt_start"),
+            "duration": ref.get("excerpt_duration"),
+        }
+
+    if subject == "input" and mode == "standalone":
+        role_map = doc.get("role_mapping")
+        if isinstance(role_map, dict) and role_map:
+            data["part"] = next(iter(role_map))
+
+    if mode == "paired":
+        if (doc.get("confounders") or {}).get("unconfirmed_without_mix"):
+            data["unconfirmed_without_mix"] = True
+        standalone = (doc.get("measurements") or {}).get("standalone")
+        if isinstance(standalone, dict) and standalone:
+            data["parts"] = {
+                name: {
+                    "verdict": sub.get("verdict"),
+                    "reason_codes": list(sub.get("reason_codes") or []),
+                }
+                for name, sub in standalone.items()
+                if isinstance(sub, dict)
+            }
+
+    if verdict == "inconclusive":
+        spans: list[dict] = []
+        raw_sections = doc.get("sections") or []
+        if mode == "standalone":
+            selected = [s for s in raw_sections if s.get("verdict") == "likely_separated"]
+        else:
+            selected = list(raw_sections)
+        for sec in selected:
+            entry = {k: sec[k] for k in ("start", "end", "pair", "stem", "verdict")
+                     if sec.get(k) is not None}
+            if entry:
+                spans.append(entry)
+        if mode == "paired":
+            standalone = (doc.get("measurements") or {}).get("standalone")
+            if isinstance(standalone, dict):
+                for name, sub in standalone.items():
+                    if not isinstance(sub, dict):
+                        continue
+                    for sec in sub.get("sections") or []:
+                        if sec.get("verdict") != "likely_separated":
+                            continue
+                        entry = {"stem": name}
+                        for k in ("start", "end", "verdict"):
+                            if sec.get(k) is not None:
+                                entry[k] = sec[k]
+                        spans.append(entry)
+        if spans:
+            data["sections"] = spans[:32]
+
+    return data
+
+
+def provenance_tag(doc: dict, *, subject: str = "stems",
+                   scope: str | None = None) -> str:
+    """Serialize `provenance_tag_data` as compact JSON for the MP4 freeform atom."""
+    import json
+
+    return json.dumps(
+        provenance_tag_data(doc, subject=subject, scope=scope),
+        ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+    )
+
+
+def write_provenance_tag(path: str, doc: dict, *, subject: str = "stems",
+                         scope: str | None = None) -> dict:
+    """Write the compact provenance summary into `path`'s `bejeweled:provenance` tag."""
+    import json
+    from pcmusic import mp4tags
+
+    data = provenance_tag_data(doc, subject=subject, scope=scope)
+    mp4tags.write_tags(
+        path,
+        mean=BEJEWELED_MEAN,
+        freeform={PROVENANCE_TAG: json.dumps(data, ensure_ascii=False,
+                                             separators=(",", ":"), allow_nan=False)},
+    )
+    return data
+
+
+def read_provenance_tag(path: str) -> dict | None:
+    """Read the `bejeweled:provenance` MP4 tag from `path`, or None if absent/unreadable."""
+    import json
+    from pcmusic import mp4tags
+
+    try:
+        raw = mp4tags.read_freeform(path, BEJEWELED_MEAN).get(PROVENANCE_TAG)
+    except (OSError, ValueError):
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def provenance_mode(mode: str | None, cfg: dict | None = None, *,
@@ -902,15 +1066,18 @@ def rip_festival(track: dict, out_dir: str, cfg: dict, *, keys: str | None = Non
         return Written(work, stem_set)
 
     out_path = _write_ni(stem_set, out_dir, cfg, festival.NI_MERGE, codec, palette, analyze)
+    if prov_mode != "none":
+        prov = check_festival_provenance(out_path, prov_mode, cfg)
+        stem_set.extra["provenance"] = prov
+        stem_set.extra["provenance_mode"] = prov_mode
+        if prov is not None and should_write_provenance(cfg):
+            write_provenance_tag(out_path, prov, subject="stems", scope=prov_mode)
     stems = target and write_engine(stem_set, out_path, target, festival.NI_MERGE)
     for stem in stem_set.stems:
         os.remove(stem.path)
     if stem_set.cover and os.path.exists(stem_set.cover):
         os.remove(stem_set.cover)
     os.rmdir(work)
-    if prov_mode != "none":
-        stem_set.extra["provenance"] = check_festival_provenance(out_path, prov_mode, cfg)
-        stem_set.extra["provenance_mode"] = prov_mode
     return Written(out_path, stem_set, stems)
 
 
@@ -1118,6 +1285,8 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
 
     merge = {"Lead": "Other"} if stem_set.get("Lead") else None
     out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette, analyze)
+    if input_prov is not None and should_write_provenance(cfg):
+        write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
     engine_stems = target and write_engine(stem_set, out_path, target, merge)
     written = unpacked + [grafted, cover]
     if stem_set.master != clean.master:
@@ -1224,6 +1393,8 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
 
     merge = {"Lead": "Other"} if stem_set.get("Lead") else None
     out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette, analyze)
+    if input_prov is not None and should_write_provenance(cfg):
+        write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
     engine_stems = target and write_engine(stem_set, out_path, target, merge)
     written = unpacked + [s.path for s in stem_set.stems] + [cover, stem_set.master]
     for leftover in written:
@@ -1295,6 +1466,8 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
         return Written(work, stem_set)
 
     out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette, analyze)
+    if input_prov is not None and should_write_provenance(cfg):
+        write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
     engine_stems = target and write_engine(stem_set, out_path, target, separate.NI_MERGE)
     written = [s.path for s in stem_set.stems] + [stem_set.cover]
     if stem_set.master not in given.values():

@@ -100,7 +100,7 @@ An assembly is still a separation, so it is marked as one, with letters for the 
 Pass `--suffix` to change it, or `--no-suffix` to drop it, and set `mark_titles = false` under `[combine]` to turn it off entirely.
 
 ## Provenance
-Before separating, bejeweled checks the input stems in `graft` and `extend`, and the input instrumental or acapella in `assemble`, for source-separation signatures and prints the verdict without aborting or changing the title marker. In `assemble` without `--mix`, the two parts can only be checked against each other and cannot be confirmed without a reference mix.
+Before separating, bejeweled checks the input stems in `graft` and `extend`, and the input instrumental or acapella in `assemble`, for source-separation signatures and prints the verdict without aborting or changing the title marker. When writing a `.stem.mp4`, bejeweled stores the input verdict in its `bejeweled:provenance` tag. In `assemble` without `--mix`, the two parts can only be checked against each other and cannot be confirmed without a reference mix.
 
 | `--provenance` | What |
 | --- | --- |

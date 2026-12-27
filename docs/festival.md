@@ -65,7 +65,7 @@ Trimming stops short of the downbeat when a stem starts before it, some songs op
 Removing the count-in also means the file starts on the downbeat, or just before it, which is usually what you want when Mixxx detects the beatgrid.
 
 ## Provenance
-Not every track in Fortnite Festival's catalogue is a true multitrack, some are full separations or backing-only splits. After ripping a track, bejeweled runs separation detection on it and reports the verdict without modifying the file or its title marker.
+Not every track in Fortnite Festival's catalogue is a true multitrack, some are full separations or backing-only splits. After ripping a track, bejeweled runs separation detection on it, reports the verdict, and stores a compact summary in the file's `bejeweled:provenance` tag without changing its audio or title marker.
 
 | `--provenance` | What |
 | --- | --- |

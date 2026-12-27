@@ -51,6 +51,8 @@ backgrounds = ["#1E1E1E"]
 [metadata]
 # Record which tool and which source produced the file, in the comment field.
 write_comment = true
+# Store provenance verdicts in a bejeweled MP4 tag when a check runs on a written file.
+write_provenance = true
 # Look up cover art on iTunes, then Deezer, for a song that arrives without any.
 find_cover = true
 

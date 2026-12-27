@@ -246,6 +246,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="length of the excerpt to analyse, in seconds")
     p_det.add_argument("--json", action="store_true",
                        help="print the raw pcmusic.provenance JSON report")
+    p_det.add_argument("--write", action="store_true",
+                       help="store the provenance summary in the MP4 file's "
+                            "bejeweled:provenance tag (off by default)")
 
     p_color = sub.add_parser("recolor", help="restyle existing stem files in place")
     p_color.add_argument("files", nargs="+")
@@ -715,10 +718,13 @@ def _convert_one(target, args, cfg):
     jobs.write_ni(stem_set, out_path, cfg, merge=merge, codec=args.codec,
                   palette=args.palette, names=names, find_cover=not args.no_cover)
     jobs.after_write(stem_set, out_path, cfg, args.analyze)
-    stems = engine and jobs.write_engine(stem_set, out_path, engine, merge)
     if prov_mode != "none":
-        stem_set.extra["provenance"] = jobs.check_stem_provenance(out_path, prov_mode, cfg)
+        prov = jobs.check_stem_provenance(out_path, prov_mode, cfg)
+        stem_set.extra["provenance"] = prov
         stem_set.extra["provenance_mode"] = prov_mode
+        if prov is not None and jobs.should_write_provenance(cfg):
+            jobs.write_provenance_tag(out_path, prov, subject="stems", scope=prov_mode)
+    stems = engine and jobs.write_engine(stem_set, out_path, engine, merge)
     return jobs.Written(out_path, stem_set, stems), True
 
 
@@ -1099,6 +1105,7 @@ def _detect(args) -> int:
     payload = jobs.detect_provenance(
         args.files, cfg, references=args.reference, streams=streams,
         mix_stream=args.mix_stream, start=args.start, duration=args.duration,
+        write=args.write,
     )
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
@@ -1153,6 +1160,44 @@ def _palette(args) -> int:
     return 0
 
 
+def _report_stored_provenance(tag: dict) -> None:
+    reasons = [r for r in (tag.get("reason_codes") or []) if r != "synthesized_stream0_mix"]
+    if not reasons:
+        reasons = list(tag.get("reason_codes") or [])
+    if tag.get("unconfirmed_without_mix"):
+        reasons.append("pass --mix to confirm")
+    reason_part = f" ({', '.join(reasons)})" if reasons else ""
+
+    prefix = ""
+    if tag.get("subject") == "input":
+        if tag.get("part"):
+            prefix = f"input {tag['part']}: "
+        elif tag.get("mode") == "paired":
+            prefix = "input parts: "
+        else:
+            prefix = "input stems: "
+
+    scope_part = ""
+    excerpt = tag.get("excerpt")
+    if (tag.get("scope") == "excerpt" and isinstance(excerpt, dict)
+            and excerpt.get("duration") is not None):
+        start = excerpt.get("start") or 0.0
+        scope_part = f" [excerpt {_clock(start)}-{_clock(start + excerpt['duration'])}]"
+    elif tag.get("scope"):
+        scope_part = f" [{tag['scope']}]"
+
+    versions = [f"{k} {tag[k]}" for k in ("bejeweled", "pcmusic", "estimator") if tag.get(k)]
+    ver_part = f" ({', '.join(versions)})" if versions else ""
+    print(f"  provenance  {prefix}{tag.get('verdict')}{reason_part}{scope_part}{ver_part}")
+    parts = tag.get("parts")
+    if isinstance(parts, dict) and tag.get("verdict") != "likely_real":
+        for name, sub in parts.items():
+            sub_reasons = [r for r in (sub.get("reason_codes") or [])
+                           if r != "independent_residual_phase"]
+            sub_part = f" ({', '.join(sub_reasons)})" if sub_reasons else ""
+            print(f"    {name}: {sub.get('verdict')}{sub_part}")
+
+
 def _info(args) -> int:
     for path in args.files:
         metadata = ni_stem.read_metadata(path)
@@ -1163,6 +1208,9 @@ def _info(args) -> int:
         print(f"  version {metadata.get('version')}")
         for entry in metadata.get("stems", []):
             print(f"  {entry.get('name'):<7} {entry.get('color')}")
+        stored = jobs.read_provenance_tag(path)
+        if stored is not None:
+            _report_stored_provenance(stored)
     return 0
 
 

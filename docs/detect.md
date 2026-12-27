@@ -1,5 +1,5 @@
 # Separation detection
-`bejeweled detect` checks whether stems carry the shared-phase signature left by source separation, and flags localized separated stretches such as grafts or separated samples. It only reads the audio and never writes to the input files. `bejeweled festival rip` and `bejeweled combine` (`graft`, `extend`, `assemble`) run an excerpt check automatically unless you pass `--provenance none`, and `bejeweled convert` accepts `--provenance excerpt` or `--provenance full` to opt in.
+`bejeweled detect` checks whether stems carry the shared-phase signature left by source separation, and flags localized separated stretches such as grafts or separated samples. It only reads the audio and never writes to the input files unless you pass `--write`. `bejeweled festival rip` and `bejeweled combine` (`graft`, `extend`, `assemble`) run an excerpt check automatically unless you pass `--provenance none`, and `bejeweled convert` accepts `--provenance excerpt` or `--provenance full` to opt in.
 
 ```sh
 bejeweled detect track.stem.mp4
@@ -46,6 +46,10 @@ Repeat `--reference` to score the same candidate against more than one mix, such
 | `--start SECONDS` | Start of the excerpt to analyse, in seconds |
 | `--duration SECONDS` | Length of the excerpt to analyse, in seconds |
 | `--json` | Print the versioned `pcmusic.provenance` JSON report instead of the text summary |
+| `--write` | Store the provenance summary in the MP4 file's `bejeweled:provenance` tag (off by default, single MP4 with at most one reference) |
+
+## Stored metadata
+When `festival rip`, `combine`, or `convert` (from a folder) writes a `.stem.mp4` with provenance checking enabled, bejeweled stores a compact JSON summary in the file's `bejeweled:provenance` MP4 freeform tag, recording the verdict, reason codes, scope, whether the stems or the inputs were checked, and the bejeweled, pcmusic and estimator versions. Pass `--write` to `bejeweled detect` to write the same tag to an existing MP4 file, set `write_provenance = false` under `[metadata]` in the config to disable writing it, and run `bejeweled info` to view it.
 
 ## JSON output
 Pass `--json` to emit the versioned `pcmusic.provenance` report directly, the same payload the MCP server's `detect_provenance` tool returns. Unmeasured numbers are emitted as `null`, never `NaN` or `Infinity`. When several references are given, the output is an object with a `results` list holding one report per reference.

@@ -1191,3 +1191,188 @@ def test_report_input_provenance_formats_standalone_sections_and_paired_clean(ca
     }, scope="full")
     out2 = capsys.readouterr().out.strip().splitlines()
     assert out2 == ["input parts: likely_real (no_shared_audio, confirmed_by_standalone)"]
+
+
+# ----------------------------------------------------------- stored provenance MP4 tag
+
+def test_provenance_tag_payload_includes_versions_and_strips_paths():
+    from bejeweled import __version__
+
+    doc = {
+        "schema": "pcmusic.provenance",
+        "version": 1,
+        "estimator_version": "1.0.0",
+        "mode": "standalone",
+        "verdict": "inconclusive",
+        "reason_codes": ["localized_separation"],
+        "role_mapping": {"instrumental": "candidate"},
+        "reference": {
+            "path": "/secret/local/path/mix.flac",
+            "name": "mix.flac",
+            "kind": "external",
+            "excerpt_start": 20.0,
+            "excerpt_duration": 80.0,
+        },
+        "sections": [
+            {"start": 20.0, "end": 25.0, "verdict": "likely_real", "pa_wk": 0.01},
+            {"start": 30.0, "end": 34.0, "verdict": "likely_separated", "pa_wk": 0.55},
+        ],
+    }
+    raw = jobs.provenance_tag(doc, subject="input", scope="excerpt")
+    assert "/secret/local/path" not in raw
+    assert "mix.flac" not in raw
+    data = json.loads(raw)
+    assert data["version"] == 1
+    assert data["bejeweled"] == __version__
+    assert data["pcmusic"] and data["pcmusic"] != "unknown"
+    assert data["estimator"] == "1.0.0"
+    assert data["subject"] == "input"
+    assert data["part"] == "instrumental"
+    assert data["scope"] == "excerpt"
+    assert data["excerpt"] == {"start": 20.0, "duration": 80.0}
+    assert data["verdict"] == "inconclusive"
+    assert data["sections"] == [{"start": 30.0, "end": 34.0, "verdict": "likely_separated"}]
+
+
+def test_detect_write_is_opt_in_and_validated(synth_bundle, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(tmp_path / "none.toml"))
+    copy_mp4 = str(tmp_path / "copy.stem.mp4")
+    shutil.copy2(synth_bundle["sep_stem_mp4"], copy_mp4)
+    before = _fingerprint(copy_mp4)
+
+    # Plain detect never writes the tag
+    assert cli.main(["detect", copy_mp4]) == 0
+    capsys.readouterr()
+    assert _fingerprint(copy_mp4) == before
+    assert jobs.read_provenance_tag(copy_mp4) is None
+
+    # --write rejects non-MP4, two-file pairs, and multiple references
+    assert cli.main(["detect", synth_bundle["sep_vox"], "-r", synth_bundle["mix"], "--write"]) == 1
+    assert "--write" in capsys.readouterr().err
+    assert cli.main(["detect", synth_bundle["sep_vox"], synth_bundle["sep_back"], "--write"]) == 1
+    assert "--write" in capsys.readouterr().err
+    assert cli.main([
+        "detect", copy_mp4, "-r", synth_bundle["mix"], "-r", synth_bundle["other_mix"], "--write",
+    ]) == 1
+    assert "at most one reference" in capsys.readouterr().err
+    assert _fingerprint(copy_mp4) == before
+
+    # --write on a single .stem.mp4 writes the bejeweled:provenance tag and shows in info
+    assert cli.main(["detect", copy_mp4, "--write"]) == 0
+    capsys.readouterr()
+    tag = jobs.read_provenance_tag(copy_mp4)
+    assert tag is not None
+    assert tag["subject"] == "stems"
+    assert tag["mode"] == "stem_set"
+    assert tag["scope"] == "full"
+    assert tag["verdict"] == "likely_separated"
+    assert tag["bejeweled"] and tag["pcmusic"] and tag["estimator"]
+
+    assert cli.main(["info", copy_mp4]) == 0
+    info_out = capsys.readouterr().out
+    assert "provenance  likely_separated (full_stem_separation) [full]" in info_out
+    assert f"bejeweled {tag['bejeweled']}" in info_out
+    assert f"pcmusic {tag['pcmusic']}" in info_out
+
+
+def test_festival_combine_and_convert_write_provenance_metadata(
+    synth_bundle, ffmpeg, tmp_path, monkeypatch, capsys
+):
+    from bejeweled.sources import combine, festival
+
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(tmp_path / "none.toml"))
+    real_parts = _make_synthetic_stems(10.0, seed=21)
+    _, sep_parts = _oracle_separate(real_parts)
+
+    # 1) Festival rip writes subject="stems" by default, and respects write_provenance=False
+    def fake_rip(tr, work, **kwargs):
+        os.makedirs(work, exist_ok=True)
+        stems = [
+            Stem("Drums", _write_wav(os.path.join(work, "Drums.wav"), sep_parts[0])),
+            Stem("Bass", _write_wav(os.path.join(work, "Bass.wav"), sep_parts[1])),
+            Stem("Lead", _write_wav(os.path.join(work, "Lead.wav"), 0.5 * sep_parts[2])),
+            Stem("Vocals", _write_wav(os.path.join(work, "Vocals.wav"), sep_parts[3])),
+            Stem("Other", _write_wav(os.path.join(work, "Other.wav"), 0.5 * sep_parts[2])),
+        ]
+        return StemSet(title=f"{tr['title']} (FN)", stems=stems, artist=tr["artist"])
+
+    monkeypatch.setattr(festival, "rip", fake_rip)
+    track = {"sid": "t9", "title": "Meta Song", "artist": "Tester"}
+    written_fest = jobs.rip_festival(track, str(tmp_path / "fest_on"), {"output": {"codec": "alac"}})
+    fest_tag = jobs.read_provenance_tag(written_fest.path)
+    assert fest_tag is not None
+    assert fest_tag["subject"] == "stems"
+    assert fest_tag["scope"] == "excerpt"
+    assert fest_tag["verdict"] == "likely_separated"
+    assert fest_tag["bejeweled"] and fest_tag["pcmusic"]
+
+    written_fest_off = jobs.rip_festival(
+        track, str(tmp_path / "fest_off"),
+        {"output": {"codec": "alac"}, "metadata": {"write_provenance": False}},
+    )
+    assert written_fest_off.stem_set.extra["provenance"]["verdict"] == "likely_separated"
+    assert jobs.read_provenance_tag(written_fest_off.path) is None
+
+    # 2) combine assemble writes subject="input" with per-part breakdown
+    _stub_separator(ffmpeg, monkeypatch)
+    parts36 = _make_synthetic_stems(36.0, seed=77)
+    mix36, sep36 = _oracle_separate(parts36)
+    mix_wav = _write_wav(tmp_path / "m36.wav", mix36)
+    sep_inst_wav = _write_wav(tmp_path / "si36.wav", sum(sep36[:3]))
+    real_vox_wav = _write_wav(tmp_path / "rv36.wav", parts36[3])
+
+    written_asm = jobs.assemble_file(
+        str(tmp_path / "asm_out"), {"output": {"codec": "alac"}},
+        mix=mix_wav, instrumental=sep_inst_wav, acapella=real_vox_wav,
+    )
+    asm_tag = jobs.read_provenance_tag(written_asm.path)
+    assert asm_tag is not None
+    assert asm_tag["subject"] == "input"
+    assert asm_tag["mode"] == "paired"
+    assert asm_tag["verdict"] == "likely_separated"
+    assert asm_tag["parts"]["acapella"]["verdict"] == "likely_real"
+    assert asm_tag["parts"]["instrumental"]["verdict"] == "likely_separated"
+
+    assert cli.main(["info", written_asm.path]) == 0
+    asm_info = capsys.readouterr().out
+    assert "provenance  input parts: likely_separated" in asm_info
+    assert "acapella: likely_real" in asm_info
+    assert "instrumental: likely_separated" in asm_info
+
+    # 3) combine graft writes subject="input" onto the written .stem.mp4
+    monkeypatch.setattr(
+        combine, "graft",
+        lambda clean, donor, work, **kw: StemSet(
+            title=clean.title, stems=clean.stems, master=clean.master,
+            extra={"graft": combine.Graft("Vocals", 0.0, 0.0, [combine.Window(1.0, 2.0)], [])},
+        ),
+    )
+    written_graft = jobs.graft_file(
+        synth_bundle["sep_stem_mp4"], synth_bundle["mix"], str(tmp_path / "graft_meta"),
+        {"output": {"codec": "alac"}},
+    )
+    graft_tag = jobs.read_provenance_tag(written_graft.path)
+    assert graft_tag is not None
+    assert graft_tag["subject"] == "input"
+    assert graft_tag["verdict"] == "likely_separated"
+
+    # 4) convert on a folder with --provenance excerpt writes tag; existing .stem.mp4 is untouched
+    sep_folder = tmp_path / "Sep Conv"
+    jobs.stem_file_to_files(synth_bundle["sep_stem_mp4"], str(sep_folder))
+    conv_out = str(tmp_path / "conv_meta.stem.mp4")
+    assert cli.main([
+        "convert", str(sep_folder), "--codec", "alac", "--no-cover",
+        "--provenance", "excerpt", "-o", conv_out,
+    ]) == 0
+    capsys.readouterr()
+    conv_tag = jobs.read_provenance_tag(conv_out)
+    assert conv_tag is not None and conv_tag["subject"] == "stems" and conv_tag["verdict"] == "likely_separated"
+
+    existing_copy = str(tmp_path / "existing.stem.mp4")
+    shutil.copy2(synth_bundle["sep_stem_mp4"], existing_copy)
+    before_existing = _fingerprint(existing_copy)
+    assert cli.main([
+        "convert", existing_copy, "--format", "files",
+        "--provenance", "excerpt", "-o", str(tmp_path / "unpacked_existing"),
+    ]) == 0
+    assert _fingerprint(existing_copy) == before_existing
