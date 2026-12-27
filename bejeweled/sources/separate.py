@@ -16,10 +16,14 @@ compute, so four groups is fixed rather than a setting.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
+import struct
 from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
 
 from .. import demucs as dm
 from .. import ffmpeg as ff
@@ -93,6 +97,15 @@ _GROUP_OF = {
 }
 
 _H = 0.7071067811865476
+
+# Non-bed groups quieter than this relative to the bed are folded into the bed rather
+# than separated on their own. Across nine Atmos renders against Festival's real stems,
+# -25 and -30 dB both matched four-group SDR to 0.00 dB (cutting Big Dawgs from four
+# groups to two and Say So to three), while -20 dB cost 0.40 dB on Kiss Me More whose
+# height channels sit at -21.8 dB. Splitting C out of the bed was also tested and gained
+# only +0.01 dB on average while regressing Bad Romance by 0.19 dB, so bed stays whole.
+PRUNE_GROUP_DB = -28.0
+_SILENT_GROUP_DB = -90.0
 
 
 def gains(role: str) -> tuple[float, float]:
@@ -286,12 +299,15 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         submixes, master_scratch = _fold_submixes(
             ffmpeg, path, stream["index"], layout, plan, mix_dir, scratch
         )
+        if len(submixes) > 1:
+            submixes = _prune_submixes(ffmpeg, submixes, mix_dir)
 
         separated = _run_separator(separator, list(submixes.values()),
                                    os.path.join(scratch, "sep"), model, device, progress,
                                    ffmpeg, demucs, audio_separator, session=session)
 
-        stem_names = list(separated[submixes[next(iter(plan))]])
+        active_groups = list(submixes)
+        stem_names = list(separated[submixes[active_groups[0]]])
         stem_outputs = []
         to_mix = []
         for stem_name in stem_names:
@@ -333,7 +349,8 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     else:
         source = f"demucs {model}"
     if len(LAYOUTS[layout]) > 2:
-        source += f", {layout} render in {len(plan)} groups"
+        noun = "group" if len(active_groups) == 1 else "groups"
+        source += f", {layout} render in {len(active_groups)} {noun}"
     return StemSet(
         title=tags["title"] or os.path.splitext(os.path.basename(path))[0],
         artist=tags["artist"],
@@ -346,7 +363,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         stems=stems,
         master=master,
         source=source,
-        extra={"layout": layout, "groups": list(plan), "separator": separator},
+        extra={"layout": layout, "groups": active_groups, "separator": separator},
     )
 
 
@@ -375,6 +392,84 @@ def _fold_submixes(ffmpeg: str, path: str, stream_index: int, layout: str,
     cmd += ["-filter_complex", ";".join(filters), *maps]
     ff.run(cmd)
     return {name: out for name, _, out in items}, master_scratch
+
+
+def _wav_rms_db(path: str) -> float:
+    """RMS level in dBFS of a 32-bit float WAV, streaming in small blocks."""
+    with open(path, "rb") as f:
+        header = f.read(12)
+        if len(header) < 12 or header[:4] not in (b"RIFF", b"RF64") or header[8:12] != b"WAVE":
+            return 0.0
+        data_size = None
+        while True:
+            chunk = f.read(8)
+            if len(chunk) < 8:
+                return -120.0
+            kind, size = struct.unpack("<4sI", chunk)
+            if kind == b"data":
+                # RF64 sets size to 0xFFFFFFFF; read until EOF in that case
+                data_size = None if size == 0xFFFFFFFF else size
+                break
+            f.seek(size + (size & 1), os.SEEK_CUR)
+        remaining = data_size
+        sq_sum = 0.0
+        count = 0
+        block_bytes = 1024 * 1024
+        while True:
+            to_read = block_bytes if remaining is None else min(block_bytes, remaining)
+            if to_read <= 0:
+                break
+            raw = f.read(to_read)
+            if not raw:
+                break
+            usable = len(raw) - (len(raw) % 4)
+            if usable:
+                arr = np.frombuffer(raw[:usable], dtype="<f4")
+                sq_sum += float(np.dot(arr.astype(np.float64), arr.astype(np.float64)))
+                count += arr.size
+            if remaining is not None:
+                remaining -= len(raw)
+    if not count or sq_sum <= 0.0:
+        return -120.0
+    rms = math.sqrt(sq_sum / count)
+    return 20.0 * math.log10(rms) if rms > 1e-10 else -120.0
+
+
+def _prune_submixes(ffmpeg: str, submixes: dict[str, str], mix_dir: str) -> dict[str, str]:
+    """Fold silent or near-silent non-bed groups into the bed so they skip separation.
+
+    Preserves the exact stereo sum: dead-silent groups are dropped, while quiet groups
+    with audible floor energy are summed into the bed before separation.
+    """
+    if "bed" not in submixes:
+        return submixes
+    levels = {name: _wav_rms_db(p) for name, p in submixes.items()}
+    bed_db = levels["bed"]
+    if bed_db <= _SILENT_GROUP_DB:
+        return submixes
+
+    kept: dict[str, str] = {"bed": submixes["bed"]}
+    merge_into_bed: list[str] = []
+    for name, wav_path in submixes.items():
+        if name == "bed":
+            continue
+        lvl = levels[name]
+        if lvl - bed_db < PRUNE_GROUP_DB:
+            if lvl > _SILENT_GROUP_DB:
+                merge_into_bed.append(wav_path)
+            else:
+                os.remove(wav_path)
+        else:
+            kept[name] = wav_path
+
+    if merge_into_bed:
+        merged = os.path.join(mix_dir, "bed.merged.wav")
+        ff.mix(ffmpeg, [kept["bed"], *merge_into_bed], merged, ["-c:a", "pcm_f32le"])
+        os.replace(merged, kept["bed"])
+        for old in merge_into_bed:
+            if os.path.exists(old):
+                os.remove(old)
+    return kept
 
 
 def _run_separator(separator, inputs, out_dir, model, device, progress,

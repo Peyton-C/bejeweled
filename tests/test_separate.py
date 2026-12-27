@@ -470,3 +470,53 @@ def test_separate_batch_pipelines_and_skips_bad_files(ffmpeg, fake_audio_separat
     for name in written_files:
         assert ni_stem.read_metadata(str(out_dir / name))["version"] == 1
 
+
+def _render_amplitudes(ffmpeg, path, amplitudes):
+    """Multichannel WAV with an explicit noise amplitude (or 0 for silence) per channel."""
+    inputs = []
+    for i, amp in enumerate(amplitudes):
+        if amp:
+            inputs += ["-f", "lavfi", "-i", f"anoisesrc=seed={i + 1}:amplitude={amp}:duration=1"]
+        else:
+            inputs += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono,atrim=duration=1"]
+    chain = "".join(f"[{i}:a]" for i in range(len(amplitudes)))
+    subprocess.run([ffmpeg, "-v", "error", "-y", *inputs,
+                    "-filter_complex", f"{chain}amerge=inputs={len(amplitudes)}",
+                    "-c:a", "pcm_f32le", str(path)], check=True)
+    return str(path)
+
+
+def test_silent_and_quiet_atmos_groups_are_pruned_without_losing_audio(ffmpeg, fake_demucs, tmp_path):
+    """Groups >28 dB below bed skip separation while faint audio is folded into bed."""
+    demucs, log = fake_demucs
+    # 9.1.6: bed=0..3, surround=4..7, wide=8..9 (silent), height=10..15 (-35 dB below bed)
+    amps = [0.3] * 8 + [0.0] * 2 + [0.005] * 6
+    render = _render_amplitudes(ffmpeg, tmp_path / "sparse.wav", amps)
+    stem_set = sep.separate(render, str(tmp_path / "work"), ffmpeg=ffmpeg, demucs=demucs,
+                            separator="demucs")
+
+    assert stem_set.extra["groups"] == ["bed", "surround"]
+    assert "9.1.6 render in 2 groups" in stem_set.source
+    # The faint height audio was folded into bed rather than discarded
+    assert _residual_db(ffmpeg, [s.path for s in stem_set.stems], stem_set.master) < -120
+    # Only two WAVs reached demucs
+    wav_args = [a for a in log.read_text().splitlines()[0].split() if a.endswith(".wav")]
+    assert len(wav_args) == 2
+
+
+def test_near_stereo_atmos_collapses_to_one_group(ffmpeg, fake_demucs, tmp_path):
+    """An Atmos render whose non-bed channels are silent/faint runs as one group."""
+    demucs, log = fake_demucs
+    amps = [0.3, 0.3, 0.0, 0.0] + [0.004] * 4 + [0.0] * 8
+    render = _render_amplitudes(ffmpeg, tmp_path / "near_stereo.wav", amps)
+    stem_set = sep.separate(render, str(tmp_path / "work"), ffmpeg=ffmpeg, demucs=demucs,
+                            separator="demucs")
+
+    assert stem_set.extra["groups"] == ["bed"]
+    assert "9.1.6 render in 1 group" in stem_set.source
+    assert stem_set.master == str(tmp_path / "work" / "Master.wav")
+    assert _residual_db(ffmpeg, [s.path for s in stem_set.stems], stem_set.master) < -120
+    wav_args = [a for a in log.read_text().splitlines()[0].split() if a.endswith(".wav")]
+    assert len(wav_args) == 1
+
+

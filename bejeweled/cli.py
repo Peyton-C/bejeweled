@@ -441,8 +441,9 @@ def _separate(args) -> int:
             _clear_progress()
             layout = written.stem_set.extra["layout"]
             groups = written.stem_set.extra["groups"]
-            if len(groups) > 1:
-                print(f"  read as {layout}, separated in {len(groups)} groups: {', '.join(groups)}")
+            if layout not in ("mono", "stereo"):
+                noun = "group" if len(groups) == 1 else "groups"
+                print(f"  read as {layout}, separated in {len(groups)} {noun}: {', '.join(groups)}")
             _report(written)
 
     failed = []
@@ -501,8 +502,9 @@ def _separate_one(path, args, cfg) -> int:
 
     layout = written.stem_set.extra["layout"]
     groups = written.stem_set.extra["groups"]
-    if len(groups) > 1:
-        print(f"  read as {layout}, separated in {len(groups)} groups: {', '.join(groups)}")
+    if layout not in ("mono", "stereo"):
+        noun = "group" if len(groups) == 1 else "groups"
+        print(f"  read as {layout}, separated in {len(groups)} {noun}: {', '.join(groups)}")
 
     _report(written)
     return 0

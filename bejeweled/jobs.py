@@ -1249,15 +1249,23 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
                   palette: str | None = None, engine_library: str | None = None,
                   engine_key: str | None = None, progress=None,
                   analyze: bool | None = None, session=None) -> Written:
+    from contextlib import ExitStack
+
+    from . import roformer as rf
+
     fmt = _format(fmt, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     out_dir = os.path.abspath(out_dir)
     separator = _separator(separator, cfg)
-    stem_set, work, is_temp = _separate_stage(
-        path, out_dir, cfg, separator=separator, fmt=fmt, layout=layout, model=model,
-        device=device, suffix=suffix, no_suffix=no_suffix, progress=progress,
-        session=session,
-    )
+    with ExitStack() as stack:
+        if session is None and separator != "demucs":
+            rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
+            session = stack.enter_context(rf.Session(rf.find_audio_separator(), rf_model))
+        stem_set, work, is_temp = _separate_stage(
+            path, out_dir, cfg, separator=separator, fmt=fmt, layout=layout, model=model,
+            device=device, suffix=suffix, no_suffix=no_suffix, progress=progress,
+            session=session,
+        )
     return _finish_separate(
         path, out_dir, work, is_temp, stem_set, fmt, target, cfg,
         codec=codec, palette=palette, analyze=analyze,

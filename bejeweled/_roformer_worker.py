@@ -28,7 +28,33 @@ def _send(proto, payload: dict) -> None:
     proto.flush()
 
 
-def _separate_job(separator, inputs: list[str], out_dir: str, headroom_peak: float) -> dict:
+# Chunks whose unscaled sample peak sits below -80 dBFS are digital silence (common in
+# Atmos wide, height and surround groups outside choruses) and skip GPU inference.
+_SILENCE_PEAK = 1e-4
+
+
+def _install_silence_skip(separator, active_gain: list[float]) -> None:
+    """Wrap RoFormer chunk inference to return zeros for silent chunks."""
+    import torch
+
+    model_inst = getattr(separator, "model_instance", None)
+    if model_inst is None or not getattr(model_inst, "is_roformer", False):
+        return
+    orig_run = getattr(model_inst, "_run_roformer_model", None)
+    if orig_run is None:
+        return
+    num_stems = len(model_inst.model_data_cfgdict.training.instruments)
+
+    def _run_skip_silence(part):
+        if float(part.abs().max()) < _SILENCE_PEAK * active_gain[0]:
+            return torch.zeros((num_stems, *part.shape), dtype=part.dtype, device=part.device)
+        return orig_run(part)
+
+    model_inst._run_roformer_model = _run_skip_silence
+
+
+def _separate_job(separator, inputs: list[str], out_dir: str, headroom_peak: float,
+                  active_gain: list[float]) -> dict:
     import numpy as np
     import soundfile as sf
 
@@ -52,7 +78,9 @@ def _separate_job(separator, inputs: list[str], out_dir: str, headroom_peak: flo
     separator.output_dir = raw_dir
     if getattr(separator, "model_instance", None) is not None:
         separator.model_instance.output_dir = raw_dir
-    separator.separate(scaled)
+    for path, dst in zip(inputs, scaled):
+        active_gain[0] = gains[path]
+        separator.separate([dst])
 
     raw_files = sorted(os.listdir(raw_dir)) if os.path.isdir(raw_dir) else []
     found = {}
@@ -100,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
             use_torch_compile=True,
         )
         separator.load_model(model_filename=args.model)
+        active_gain = [1.0]
+        _install_silence_skip(separator, active_gain)
     except BaseException as exc:
         _send(proto, {"ready": False, "error": f"{exc}\n{traceback.format_exc()}"})
         return 1
@@ -122,7 +152,8 @@ def main(argv: list[str] | None = None) -> int:
             _send(proto, {"ok": False, "error": f"unknown command: {cmd!r}"})
             continue
         try:
-            stems = _separate_job(separator, req["inputs"], req["out_dir"], args.headroom_peak)
+            stems = _separate_job(separator, req["inputs"], req["out_dir"],
+                                  args.headroom_peak, active_gain)
             _send(proto, {"ok": True, "stems": stems})
         except BaseException as exc:
             _send(proto, {"ok": False, "error": str(exc)})
