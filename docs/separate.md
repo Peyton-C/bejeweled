@@ -10,7 +10,7 @@ bejeweled separate ~/Music/Atmos/                   # every song in a folder
 bejeweled separate ~/Music/Atmos/*.wav
 ```
 
-A folder is read one level deep. In a batch a file that fails is reported and skipped, and the failures are listed again at the end.
+A folder is read one level deep. In a batch, bejeweled keeps the RoFormer model loaded across tracks and encodes finished tracks in the background while the next one separates. A file that fails is reported and skipped, and the failures are listed again at the end.
 
 ## Separators
 | Separator | What runs | Needs |
@@ -74,7 +74,7 @@ A multichannel file is not simply folded to stereo and separated. bejeweled fold
 | Wide | Lw, Rw |
 | Height | every top channel |
 
-This works because a mixer who puts pads, synths and backing vocals in the surrounds and heights has already pulled them apart from what stays in the bed. The result has noticeably less bleed on Other and Vocals than separating the stereo fold. Drums and bass barely change, since they sit in the bed in almost every mix.
+This works because a mixer who puts pads, synths and backing vocals in the surrounds and heights has already pulled them apart from what stays in the bed. The result has noticeably less bleed on Other and Vocals than separating the stereo fold. Drums and bass barely change, since they sit in the bed in almost every mix. Groups that are silent or far quieter than the bed are folded into the bed rather than separated on their own, so a near-stereo Atmos mix runs in fewer groups, and silent passages in RoFormer skip GPU work.
 
 The groups always sum to exactly the stereo fold, so the mixdown in the stem file is the same whichever way it was separated. The fold keeps L and R as they are, sends C and LFE to both sides at -3 dB, and every other channel to its own side at -3 dB.
 
@@ -90,7 +90,7 @@ A file that declares its channel layout, as most 5.1 album rips do, is read by i
 
 `5.1.2` is also accepted with `--layout`. A file declaring a layout bejeweled cannot group, such as hexagonal, is refused rather than guessed at.
 
-Expect a 16 channel render to take four times as long as its stereo master, and a few gigabytes of scratch space beside the output while it runs.
+Expect a full 16 channel render to take up to four times as long as its stereo master, and a few gigabytes of scratch space beside the output while it runs.
 
 ## Title marker
 The song is yours but the stems are a separation, so bejeweled marks the title to keep them from passing for real stems of the same song. Two separators give audibly different stems of the same song, and stems cut from a render differ from stems cut from the stereo master, so the marker says both.
