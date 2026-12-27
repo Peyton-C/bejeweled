@@ -604,7 +604,7 @@ def _convert_all(args, cfg) -> int:
     # As with separate, a batch carries on past a bad one
     failed = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        running = {pool.submit(_convert_one, target, args, cfg): target
+        running = {pool.submit(_convert_one, target, args, cfg, parallel_ni=workers <= 2): target
                    for target in args.inputs}
         try:
             for number, done in enumerate(as_completed(running), 1):
@@ -649,7 +649,7 @@ def _assignments(specs):
     return pairs
 
 
-def _convert_one(target, args, cfg):
+def _convert_one(target, args, cfg, *, parallel_ni: bool = True):
     """Convert one input, returning what was written and whether the track itself was."""
     from .sources import local
 
@@ -715,16 +715,18 @@ def _convert_one(target, args, cfg):
         merge = dict(zip(names, NI_SLOTS))
     else:
         merge = {"Lead": "Other"} if stem_set.get("Lead") else None
-    jobs.write_ni(stem_set, out_path, cfg, merge=merge, codec=args.codec,
-                  palette=args.palette, names=names, find_cover=not args.no_cover)
-    jobs.after_write(stem_set, out_path, cfg, args.analyze)
-    if prov_mode != "none":
-        prov = jobs.check_stem_provenance(out_path, prov_mode, cfg)
-        stem_set.extra["provenance"] = prov
-        stem_set.extra["provenance_mode"] = prov_mode
-        if prov is not None and jobs.should_write_provenance(cfg):
-            jobs.write_provenance_tag(out_path, prov, subject="stems", scope=prov_mode)
-    stems = engine and jobs.write_engine(stem_set, out_path, engine, merge)
+    with jobs.engine_encode(stem_set, engine, merge) as finish_engine:
+        jobs.write_ni(stem_set, out_path, cfg, merge=merge, codec=args.codec,
+                      palette=args.palette, names=names, find_cover=not args.no_cover,
+                      parallel=parallel_ni)
+        jobs.after_write(stem_set, out_path, cfg, args.analyze)
+        if prov_mode != "none":
+            prov = jobs.check_stem_provenance(out_path, prov_mode, cfg)
+            stem_set.extra["provenance"] = prov
+            stem_set.extra["provenance_mode"] = prov_mode
+            if prov is not None and jobs.should_write_provenance(cfg):
+                jobs.write_provenance_tag(out_path, prov, subject="stems", scope=prov_mode)
+        stems = finish_engine(out_path)
     return jobs.Written(out_path, stem_set, stems), True
 
 

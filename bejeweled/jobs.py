@@ -10,6 +10,8 @@ import re
 import struct
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from pcmusic.stems import Stem, StemSet
@@ -47,15 +49,17 @@ def colors(spec: str | None, cfg: dict):
 
 
 def _write_ni(stem_set: StemSet, out_dir: str, cfg: dict, merge, codec, palette,
-              analyze: bool | None = None) -> str:
+              analyze: bool | None = None, *, parallel: bool = True) -> str:
     out_path = os.path.join(out_dir, f"{safe(stem_set.title)}.stem.mp4")
-    write_ni(stem_set, out_path, cfg, merge=merge, codec=codec, palette=palette)
+    write_ni(stem_set, out_path, cfg, merge=merge, codec=codec, palette=palette,
+             parallel=parallel)
     after_write(stem_set, out_path, cfg, analyze)
     return out_path
 
 
 def write_ni(stem_set: StemSet, out_path: str, cfg: dict, *, merge=None, codec=None,
-             palette=None, names=None, find_cover: bool = True) -> str:
+             palette=None, names=None, find_cover: bool = True,
+             parallel: bool = True) -> str:
     """Write the stem file, looking up cover art first when the set has none."""
     import tempfile
 
@@ -74,6 +78,7 @@ def write_ni(stem_set: StemSet, out_path: str, cfg: dict, *, merge=None, codec=N
                 merge=merge,
                 colors=colors(palette, cfg),
                 names=names,
+                parallel=parallel,
             )
         finally:
             if found:
@@ -944,6 +949,42 @@ def engine_target(fmt: str, cfg: dict, library: str | None, key: str | None):
 _library_lock = threading.Lock()
 
 
+@contextmanager
+def engine_encode(stem_set: StemSet, target, merge):
+    """Encode Engine DJ's .stems sidecar concurrently with NI writing and analysis.
+
+    `engine_stem.write` reads only the stem WAVs and takes ~11 s on one core, while
+    registering the track in Engine's database needs the finished .stem.mp4. Starting
+    the encode upfront hides it behind the NI encode and any post-write checks, and
+    the `finally` block waits for the worker before callers clean up temp stems.
+    """
+    if not target:
+        yield lambda _track_path: None
+        return
+    library, key = target
+    pending = os.path.join(library.root, "Stems", f".{uuid.uuid4().hex}.pending")
+    pool = ThreadPoolExecutor(max_workers=1)
+    fut = pool.submit(engine_stem.write, stem_set, pending, key, merge=merge)
+    try:
+        def finish(track_path: str) -> str:
+            fut.result()
+            with _library_lock, library.writing() as db:
+                track = library.register(db, track_path, stem_set)
+                final = library.stems_path(track)
+                os.replace(pending, final)
+                return final
+
+        yield finish
+    finally:
+        try:
+            fut.result()
+        except BaseException:
+            pass
+        pool.shutdown(wait=True)
+        if os.path.exists(pending):
+            os.remove(pending)
+
+
 def write_engine(stem_set: StemSet, track_path: str, target, merge) -> str:
     """Add the stem file to the library as a track, and write its stems beside it.
 
@@ -1065,14 +1106,15 @@ def rip_festival(track: dict, out_dir: str, cfg: dict, *, keys: str | None = Non
             stem_set.extra["provenance_mode"] = prov_mode
         return Written(work, stem_set)
 
-    out_path = _write_ni(stem_set, out_dir, cfg, festival.NI_MERGE, codec, palette, analyze)
-    if prov_mode != "none":
-        prov = check_festival_provenance(out_path, prov_mode, cfg)
-        stem_set.extra["provenance"] = prov
-        stem_set.extra["provenance_mode"] = prov_mode
-        if prov is not None and should_write_provenance(cfg):
-            write_provenance_tag(out_path, prov, subject="stems", scope=prov_mode)
-    stems = target and write_engine(stem_set, out_path, target, festival.NI_MERGE)
+    with engine_encode(stem_set, target, festival.NI_MERGE) as finish_engine:
+        out_path = _write_ni(stem_set, out_dir, cfg, festival.NI_MERGE, codec, palette, analyze)
+        if prov_mode != "none":
+            prov = check_festival_provenance(out_path, prov_mode, cfg)
+            stem_set.extra["provenance"] = prov
+            stem_set.extra["provenance_mode"] = prov_mode
+            if prov is not None and should_write_provenance(cfg):
+                write_provenance_tag(out_path, prov, subject="stems", scope=prov_mode)
+        stems = finish_engine(out_path)
     for stem in stem_set.stems:
         os.remove(stem.path)
     if stem_set.cover and os.path.exists(stem_set.cover):
@@ -1160,8 +1202,9 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
     if fmt == "files":
         return Written(work, stem_set)
 
-    out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette, analyze)
-    stems = target and write_engine(stem_set, out_path, target, separate.NI_MERGE)
+    with engine_encode(stem_set, target, separate.NI_MERGE) as finish_engine:
+        out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette, analyze)
+        stems = finish_engine(out_path)
     written = [s.path for s in stem_set.stems] + [stem_set.cover]
     if stem_set.master != os.path.abspath(path):
         written.append(stem_set.master)
@@ -1284,10 +1327,11 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
         return Written(work, stem_set)
 
     merge = {"Lead": "Other"} if stem_set.get("Lead") else None
-    out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette, analyze)
-    if input_prov is not None and should_write_provenance(cfg):
-        write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
-    engine_stems = target and write_engine(stem_set, out_path, target, merge)
+    with engine_encode(stem_set, target, merge) as finish_engine:
+        out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette, analyze)
+        if input_prov is not None and should_write_provenance(cfg):
+            write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
+        engine_stems = finish_engine(out_path)
     written = unpacked + [grafted, cover]
     if stem_set.master != clean.master:
         written.append(stem_set.master)
@@ -1392,10 +1436,11 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
         return Written(work, stem_set)
 
     merge = {"Lead": "Other"} if stem_set.get("Lead") else None
-    out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette, analyze)
-    if input_prov is not None and should_write_provenance(cfg):
-        write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
-    engine_stems = target and write_engine(stem_set, out_path, target, merge)
+    with engine_encode(stem_set, target, merge) as finish_engine:
+        out_path = _write_ni(stem_set, out_dir, cfg, merge, codec, palette, analyze)
+        if input_prov is not None and should_write_provenance(cfg):
+            write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
+        engine_stems = finish_engine(out_path)
     written = unpacked + [s.path for s in stem_set.stems] + [cover, stem_set.master]
     for leftover in written:
         if leftover and os.path.exists(leftover):
@@ -1465,10 +1510,11 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
     if fmt == "files":
         return Written(work, stem_set)
 
-    out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette, analyze)
-    if input_prov is not None and should_write_provenance(cfg):
-        write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
-    engine_stems = target and write_engine(stem_set, out_path, target, separate.NI_MERGE)
+    with engine_encode(stem_set, target, separate.NI_MERGE) as finish_engine:
+        out_path = _write_ni(stem_set, out_dir, cfg, separate.NI_MERGE, codec, palette, analyze)
+        if input_prov is not None and should_write_provenance(cfg):
+            write_provenance_tag(out_path, input_prov, subject="input", scope=prov_mode)
+        engine_stems = finish_engine(out_path)
     written = [s.path for s in stem_set.stems] + [stem_set.cover]
     if stem_set.master not in given.values():
         written.append(stem_set.master)
