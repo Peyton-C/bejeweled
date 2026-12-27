@@ -895,3 +895,299 @@ def test_report_rip_provenance_shows_excerpt_window_and_localized_spans(capsys):
     out2 = capsys.readouterr().out
     assert "provenance: inconclusive (localized_shared_phase)" in out2
     assert "0:00.0-0:18.0  Other / Vocals" in out2
+
+
+# ----------------------------------------------------------- combine & convert provenance
+
+def test_combine_and_convert_provenance_modes_and_parser():
+    assert jobs.combine_provenance_mode(None, {}) == "excerpt"
+    assert jobs.combine_provenance_mode(None, {"combine": {"provenance": "full"}}) == "full"
+    assert jobs.combine_provenance_mode("none", {"combine": {"provenance": "full"}}) == "none"
+    with pytest.raises(ValueError, match="unknown provenance mode"):
+        jobs.combine_provenance_mode("bogus", {})
+
+    assert jobs.convert_provenance_mode(None, {}) == "none"
+    assert jobs.convert_provenance_mode(None, {"local": {"provenance": "excerpt"}}) == "excerpt"
+    assert jobs.convert_provenance_mode("full", {"local": {"provenance": "none"}}) == "full"
+    with pytest.raises(ValueError, match="unknown provenance mode"):
+        jobs.convert_provenance_mode("bogus", {})
+
+    parser = cli.build_parser()
+    assert parser.parse_args(["combine", "graft", "s.stem.mp4", "m.wav", "--provenance", "full"]).provenance == "full"
+    assert parser.parse_args(["combine", "extend", "s.stem.mp4", "m.wav", "--provenance", "none"]).provenance == "none"
+    assert parser.parse_args(["combine", "assemble", "--mix", "m.wav", "--instrumental", "i.wav", "--provenance", "excerpt"]).provenance == "excerpt"
+    assert parser.parse_args(["convert", "folder", "--provenance", "excerpt"]).provenance == "excerpt"
+
+
+def _stub_separator(ffmpeg, monkeypatch, events: list[str] | None = None):
+    """Lightweight separator stub for combine provenance tests."""
+    from bejeweled.sources import combine, separate
+
+    def fake(path, work_dir, **kwargs):
+        if events is not None:
+            events.append("separate")
+        os.makedirs(work_dir, exist_ok=True)
+        audio = combine._decode(ffmpeg, path, 44100)
+        stems = [
+            Stem(name, combine._encode(ffmpeg, audio * share, 44100, os.path.join(work_dir, f"{name}.wav")))
+            for name, share in (("Drums", 0.4), ("Bass", 0.3), ("Other", 0.2), ("Vocals", 0.1))
+        ]
+        return StemSet(title="x", stems=stems, source="stub")
+
+    monkeypatch.setattr(separate, "separate", fake)
+
+
+def test_assemble_provenance_runs_before_separation_and_catches_fake_parts(
+    ffmpeg, tmp_path, monkeypatch, capsys
+):
+    from bejeweled.sources import combine
+
+    # pcmusic.align.find_offset needs at least 3 x 10s chunks
+    parts_real = _make_synthetic_stems(36.0, seed=55)
+    mix_arr, parts_sep = _oracle_separate(parts_real)
+    mix_wav = _write_wav(tmp_path / "mix.wav", mix_arr)
+    real_back_wav = _write_wav(tmp_path / "real_back.wav", sum(parts_real[:3]))
+    sep_back_wav = _write_wav(tmp_path / "sep_back.wav", sum(parts_sep[:3]))
+    real_vox_wav = _write_wav(tmp_path / "real_vox.wav", parts_real[3])
+
+    # Invalid mode fails before combine.assemble runs
+    with pytest.raises(ValueError, match="unknown provenance mode"):
+        jobs.assemble_file(
+            str(tmp_path), {}, mix=mix_wav, instrumental=sep_back_wav,
+            provenance="invalid",
+        )
+
+    # 1) Fake instrumental + mix: standalone detection fires BEFORE separation
+    events: list[str] = []
+    _stub_separator(ffmpeg, monkeypatch, events)
+    seen = {}
+
+    def on_prov(doc, mode):
+        events.append("provenance")
+        seen["doc"], seen["mode"] = doc, mode
+        cli._report_input_provenance(doc, mode)
+
+    written = jobs.assemble_file(
+        str(tmp_path / "fake_inst"), {"output": {"codec": "alac"}},
+        mix=mix_wav, instrumental=sep_back_wav,
+        fmt="files", on_provenance=on_prov,
+    )
+    assert events == ["provenance", "separate"]
+    assert seen["mode"] == "excerpt"
+    prov = written.stem_set.extra["input_provenance"]
+    assert provenance.check(prov)["mode"] == "standalone"
+    assert prov["verdict"] == "likely_separated"
+    assert "input instrumental: likely_separated" in capsys.readouterr().out
+
+    # 2) Real instrumental (offset by +1.5s) + mix: aligned first, detected as likely_real
+    real_back_audio = combine._decode(ffmpeg, real_back_wav, 44100)
+    shifted_inst = combine._encode(
+        ffmpeg,
+        np.concatenate([np.zeros((int(1.5 * 44100), 2), dtype=np.float32), real_back_audio]),
+        44100, str(tmp_path / "shifted_real_inst.wav"),
+    )
+    written_real = jobs.assemble_file(
+        str(tmp_path / "real_inst"), {"output": {"codec": "alac"}},
+        mix=mix_wav, instrumental=shifted_inst, fmt="files",
+    )
+    assert written_real.stem_set.extra["input_provenance"]["verdict"] == "likely_real"
+
+    # 3) All three: real acapella + fake instrumental + mix -> paired catches the fake instrumental
+    #    and reports per-part verdicts in CLI output
+    written_all = jobs.assemble_file(
+        str(tmp_path / "all_three"), {"output": {"codec": "alac"}},
+        mix=mix_wav, instrumental=sep_back_wav,
+        acapella=real_vox_wav, fmt="files",
+        on_provenance=cli._report_input_provenance,
+    )
+    all_prov = written_all.stem_set.extra["input_provenance"]
+    assert all_prov["mode"] == "paired"
+    assert all_prov["verdict"] == "likely_separated"
+    assert all_prov["measurements"]["standalone"]["acapella"]["verdict"] == "likely_real"
+    assert all_prov["measurements"]["standalone"]["instrumental"]["verdict"] == "likely_separated"
+    out = capsys.readouterr().out
+    assert "input parts: likely_separated" in out
+    assert "acapella: likely_real" in out
+    assert "instrumental: likely_separated" in out
+
+    # 4) Instrumental + acapella without mix -> inconclusive, notes pass --mix to confirm
+    written_nomix = jobs.assemble_file(
+        str(tmp_path / "no_mix"), {"output": {"codec": "alac"}},
+        instrumental=real_back_wav, acapella=real_vox_wav,
+        fmt="files", on_provenance=cli._report_input_provenance,
+    )
+    nomix_prov = written_nomix.stem_set.extra["input_provenance"]
+    assert nomix_prov["mode"] == "paired"
+    assert nomix_prov["verdict"] == "inconclusive"
+    assert nomix_prov["confounders"]["unconfirmed_without_mix"] is True
+    assert "pass --mix to confirm" in capsys.readouterr().out
+
+    # 5) provenance="none" skips check_assembly_provenance completely
+    monkeypatch.setattr(jobs, "check_assembly_provenance",
+                        lambda *a, **k: pytest.fail("should not check provenance"))
+    written_none = jobs.assemble_file(
+        str(tmp_path / "none"), {"output": {"codec": "alac"}},
+        mix=mix_wav, instrumental=sep_back_wav,
+        fmt="files", provenance="none",
+    )
+    assert "input_provenance" not in written_none.stem_set.extra
+
+
+def test_graft_and_extend_provenance_run_before_separation(
+    synth_bundle, ffmpeg, tmp_path, monkeypatch, capsys
+):
+    from bejeweled.sources import combine
+
+    # Invalid mode fails fast before doing any work
+    with pytest.raises(ValueError, match="unknown provenance mode"):
+        jobs.graft_file(synth_bundle["sep_stem_mp4"], synth_bundle["mix"], str(tmp_path), {}, provenance="bad")
+    with pytest.raises(ValueError, match="unknown provenance mode"):
+        jobs.extend_file(synth_bundle["sep_stem_mp4"], synth_bundle["mix"], str(tmp_path), {}, provenance="bad")
+
+    # Build a 4-stem separated folder to test folder inputs too
+    sep_folder = tmp_path / "Sep Song"
+    jobs.stem_file_to_files(synth_bundle["sep_stem_mp4"], str(sep_folder))
+
+    # Graft: provenance fires BEFORE separate.separate
+    events: list[str] = []
+    _stub_separator(ffmpeg, monkeypatch, events)
+    monkeypatch.setattr(
+        combine, "graft",
+        lambda clean, donor, work, **kw: StemSet(
+            title=clean.title, stems=clean.stems, master=clean.master,
+            extra={"graft": combine.Graft("Vocals", 0.0, 0.0, [combine.Window(1.0, 2.0)], [])},
+        ),
+    )
+
+    written = jobs.graft_file(
+        str(sep_folder), synth_bundle["mix"], str(tmp_path / "graft_out"),
+        {"output": {"codec": "alac"}}, fmt="files",
+        on_provenance=lambda doc, mode: (events.append("provenance"), cli._report_input_provenance(doc, mode)),
+    )
+    assert events == ["provenance", "separate"]
+    assert written.stem_set.extra["input_provenance"]["verdict"] == "likely_separated"
+    assert "input stems: likely_separated" in capsys.readouterr().out
+
+    # Extend: provenance fires BEFORE combine.extend on a .stem.mp4 input
+    ext_events: list[str] = []
+
+    def fake_extend(given, mix_path, work, **kw):
+        ext_events.append("extend")
+        os.makedirs(work, exist_ok=True)
+        return StemSet(
+            title=given.title, stems=given.stems, master=given.master,
+            extra={"extension": combine.Extension(
+                [combine.Piece(0.0, 5.0, "stems"), combine.Piece(5.0, 8.0, "separated")],
+                [], 120.0,
+            )},
+        )
+
+    monkeypatch.setattr(combine, "extend", fake_extend)
+    written_ext = jobs.extend_file(
+        synth_bundle["sep_stem_mp4"], synth_bundle["mix"], str(tmp_path / "ext_out"),
+        {"output": {"codec": "alac"}}, fmt="files",
+        on_provenance=lambda doc, mode: (ext_events.append("provenance"), cli._report_input_provenance(doc, mode)),
+    )
+    assert ext_events == ["provenance", "extend"]
+    assert written_ext.stem_set.extra["input_provenance"]["verdict"] == "likely_separated"
+    assert "input stems: likely_separated" in capsys.readouterr().out
+
+    # provenance="none" skips check_stem_provenance
+    monkeypatch.setattr(jobs, "check_stem_provenance",
+                        lambda *a, **k: pytest.fail("should not check provenance"))
+    written_skip = jobs.extend_file(
+        synth_bundle["sep_stem_mp4"], synth_bundle["mix"], str(tmp_path / "ext_none"),
+        {"output": {"codec": "alac"}}, fmt="files", provenance="none",
+    )
+    assert "input_provenance" not in written_skip.stem_set.extra
+
+
+def test_convert_provenance_opt_in_for_folders_and_stem_files(
+    synth_bundle, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(tmp_path / "none.toml"))
+
+    # Unpack both real and separated .stem.mp4 into folders to test folder conversion
+    real_folder = tmp_path / "Real Folder"
+    sep_folder = tmp_path / "Sep Folder"
+    jobs.stem_file_to_files(synth_bundle["real_stem_mp4"], str(real_folder))
+    jobs.stem_file_to_files(synth_bundle["sep_stem_mp4"], str(sep_folder))
+
+    # Default (no --provenance): skips provenance check completely
+    real_check = jobs.check_stem_provenance
+    monkeypatch.setattr(jobs, "check_stem_provenance",
+                        lambda *a, **k: pytest.fail("convert should default to provenance=none"))
+    assert cli.main([
+        "convert", str(sep_folder), "--codec", "alac", "--no-cover",
+        "-o", str(tmp_path / "default.stem.mp4"),
+    ]) == 0
+    assert "provenance:" not in capsys.readouterr().out
+    monkeypatch.setattr(jobs, "check_stem_provenance", real_check)
+
+    # Opt-in --provenance excerpt on separated folder -> reports likely_separated
+    assert cli.main([
+        "convert", str(sep_folder), "--codec", "alac", "--no-cover",
+        "--provenance", "excerpt", "-o", str(tmp_path / "sep_checked.stem.mp4"),
+    ]) == 0
+    out_sep = capsys.readouterr().out
+    assert "provenance: likely_separated (full_stem_separation)" in out_sep
+
+    # Opt-in via [local] provenance = "excerpt" in config on real folder -> reports likely_real
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('[local]\nprovenance = "excerpt"\n')
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(cfg_path))
+    assert cli.main([
+        "convert", str(real_folder), "--codec", "alac", "--no-cover",
+        "-o", str(tmp_path / "real_checked.stem.mp4"),
+    ]) == 0
+    out_real = capsys.readouterr().out
+    assert "provenance: likely_real" in out_real
+
+    # Converting a .stem.mp4 (--format files) with --provenance excerpt reports provenance too
+    assert cli.main([
+        "convert", synth_bundle["sep_stem_mp4"], "--format", "files",
+        "--provenance", "excerpt", "-o", str(tmp_path / "unpacked_sep"),
+    ]) == 0
+    assert "provenance: likely_separated (full_stem_separation)" in capsys.readouterr().out
+
+    # Invalid [local] provenance fails fast with exit 1
+    cfg_path.write_text('[local]\nprovenance = "bogus"\n')
+    assert cli.main(["convert", str(real_folder), "--no-cover"]) == 1
+    assert "unknown provenance mode" in capsys.readouterr().err
+
+
+def test_report_input_provenance_formats_standalone_sections_and_paired_clean(capsys):
+    # Standalone with localized separation span prints only likely_separated sections
+    cli._report_input_provenance({
+        "mode": "standalone",
+        "verdict": "inconclusive",
+        "reason_codes": ["localized_separation"],
+        "role_mapping": {"acapella": "candidate"},
+        "reference": {"excerpt_start": 0.0, "excerpt_duration": 80.0},
+        "sections": [
+            {"start": 0.0, "end": 5.0, "verdict": "likely_real", "pa_wk": 0.01, "reason_codes": []},
+            {"start": 6.0, "end": 10.0, "verdict": "likely_separated", "pa_wk": 0.55,
+             "wk_side": 0.42, "reason_codes": ["shared_mixture_phase"]},
+        ],
+    }, scope="excerpt")
+    out = capsys.readouterr().out
+    assert "input acapella: inconclusive (localized_separation) [0:00.0-1:20.0]" in out
+    assert "0:06.0-0:10.0" in out
+    assert "0:00.0-0:05.0" not in out
+
+    # Clean paired verdict stays concise on one line
+    cli._report_input_provenance({
+        "mode": "paired",
+        "verdict": "likely_real",
+        "reason_codes": ["no_shared_audio", "confirmed_by_standalone"],
+        "measurements": {
+            "standalone": {
+                "acapella": {"verdict": "likely_real", "reason_codes": ["independent_residual_phase"]},
+                "instrumental": {"verdict": "likely_real", "reason_codes": ["independent_residual_phase"]},
+            },
+        },
+        "reference": {},
+        "sections": [],
+    }, scope="full")
+    out2 = capsys.readouterr().out.strip().splitlines()
+    assert out2 == ["input parts: likely_real (no_shared_audio, confirmed_by_standalone)"]

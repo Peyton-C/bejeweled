@@ -75,6 +75,7 @@ Every part must be stereo. A part that is not the same edit as the mix, a radio 
 | `--separator` | `separator` under `[separate]` | `roformer` |
 | `--model` | `model` under `[separate]` | as for `separate` |
 | `--device` | `device` under `[separate]` | as for `separate` |
+| `--provenance` | `provenance` under `[combine]` | `excerpt` |
 
 Pass `--title` to a graft when the two versions are named differently, as a clean edit often is. Artist, BPM, key and cover art come from the clean stems. An assembly takes them from the mix, or from the instrumental when there is no mix, and drops a trailing `(Instrumental)` or `(Acapella)` from the title. The separators and what they need are covered in [Separation](separate.md).
 
@@ -97,3 +98,14 @@ An assembly is still a separation, so it is marked as one, with letters for the 
 | Instrumental and acapella, with or without the mix | `(RF AC IN)` | `(HY AC IN)` | `(DE AC IN)` |
 
 Pass `--suffix` to change it, or `--no-suffix` to drop it, and set `mark_titles = false` under `[combine]` to turn it off entirely.
+
+## Provenance
+Before separating, bejeweled checks the input stems in `graft` and `extend`, and the input instrumental or acapella in `assemble`, for source-separation signatures and prints the verdict without aborting or changing the title marker. In `assemble` without `--mix`, the two parts can only be checked against each other and cannot be confirmed without a reference mix.
+
+| `--provenance` | What |
+| --- | --- |
+| `excerpt` | Default, checks an 80-second excerpt from 0:20 (or the whole track if it is shorter) |
+| `full` | Checks the whole track, slower and catches localized passages outside the excerpt |
+| `none` | Skips the check |
+
+Set `provenance` under `[combine]` in the config to change the default, or pass `--provenance` per run. See [Separation detection](detect.md) for what each verdict means.

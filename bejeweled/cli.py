@@ -107,6 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_graft.add_argument("--suffix", help="appended to the title instead of a marker "
                                           "such as '(+RF)'")
     c_graft.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+    c_graft.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                         help="check input stems for source separation: excerpt (80s from "
+                              "0:20), full (whole track) or none (default: provenance under "
+                              "[combine], or excerpt)")
 
     c_ext = comb.add_parser("extend", help="lay real stems along another version of the "
                                            "song, such as an extended mix")
@@ -122,6 +126,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_ext.add_argument("--suffix", help="appended to the title instead of a marker "
                                         "such as '(+RF)'")
     c_ext.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+    c_ext.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                       help="check input stems for source separation: excerpt (80s from "
+                            "0:20), full (whole track) or none (default: provenance under "
+                            "[combine], or excerpt)")
 
     c_asm = comb.add_parser("assemble", help="build stems from a song's mix, instrumental "
                                              "and acapella, any two or all three")
@@ -138,6 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_asm.add_argument("--suffix", help="appended to the title instead of a marker "
                                         "such as '(RF IN)'")
     c_asm.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+    c_asm.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                       help="check input instrumental and acapella for source separation: "
+                            "excerpt (80s from 0:20), full (whole track) or none (default: "
+                            "provenance under [combine], or excerpt)")
 
     # --- verbs that act on stem files, whatever produced them ---
     p_conv = sub.add_parser("convert", help="build a stem file from a folder of stems, or "
@@ -178,6 +190,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="do not look up cover art for a folder")
     p_conv.add_argument("--suffix", help="appended to the title, e.g. '(ENGINE)'")
     p_conv.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+    p_conv.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                        help="check stems for source separation: excerpt (80s from 0:20), "
+                             "full (whole track) or none (default: provenance under "
+                             "[local], or none)")
 
     _add_analyze_flag(p_conv)
 
@@ -451,7 +467,8 @@ def _graft(args) -> int:
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
-        analyze=args.analyze,
+        analyze=args.analyze, provenance=args.provenance,
+        on_provenance=_report_input_provenance,
     )
     print()
 
@@ -474,7 +491,8 @@ def _extend(args) -> int:
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=_stages(),
-        analyze=args.analyze,
+        analyze=args.analyze, provenance=args.provenance,
+        on_provenance=_report_input_provenance,
     )
     print()
 
@@ -501,6 +519,7 @@ def _assemble(args) -> int:
         suffix=args.suffix, no_suffix=args.no_suffix, fmt=args.format, codec=args.codec,
         palette=args.palette, engine_library=args.engine_library,
         engine_key=args.engine_key, progress=_stages(), analyze=args.analyze,
+        provenance=args.provenance, on_provenance=_report_input_provenance,
     )
     print()
 
@@ -550,6 +569,7 @@ def _convert(args) -> int:
         raise FileNotFoundError(f"no cover image at {args.cover}")
 
     cfg = config.load()
+    jobs.convert_provenance_mode(args.provenance, cfg)
     with tempfile.TemporaryDirectory(prefix="bejeweled-cover-") as work:
         args.cover = args.cover or _album_cover(args, cfg, work)
         return _convert_all(args, cfg)
@@ -643,13 +663,17 @@ def _convert_one(target, args, cfg):
             raise ValueError(f"{os.path.basename(target)} is already a stem file")
         if args.format == "files":
             if len(args.inputs) > 1:
-                return jobs.stem_file_to_files(target, parent=args.out), True
-            return jobs.stem_file_to_files(target, args.out), True
+                return jobs.stem_file_to_files(
+                    target, parent=args.out, cfg=cfg, provenance=args.provenance), True
+            return jobs.stem_file_to_files(
+                target, args.out, cfg=cfg, provenance=args.provenance), True
         return jobs.stem_file_to_engine(target, cfg, engine_library=args.engine_library,
-                                        engine_key=args.engine_key), False
+                                        engine_key=args.engine_key,
+                                        provenance=args.provenance), False
 
     if args.format == "files":
         raise ValueError(f"{target} is already a folder of stems")
+    prov_mode = jobs.convert_provenance_mode(args.provenance, cfg)
     fmt = args.format or cfg.get("output", {}).get("format")
     engine = jobs.engine_target(fmt if fmt == "engine" else "ni-stem", cfg,
                                 args.engine_library, args.engine_key)
@@ -692,6 +716,9 @@ def _convert_one(target, args, cfg):
                   palette=args.palette, names=names, find_cover=not args.no_cover)
     jobs.after_write(stem_set, out_path, cfg, args.analyze)
     stems = engine and jobs.write_engine(stem_set, out_path, engine, merge)
+    if prov_mode != "none":
+        stem_set.extra["provenance"] = jobs.check_stem_provenance(out_path, prov_mode, cfg)
+        stem_set.extra["provenance_mode"] = prov_mode
     return jobs.Written(out_path, stem_set, stems), True
 
 
@@ -989,23 +1016,64 @@ def _report_provenance_one(doc: dict, *, show_full_ref: bool = False) -> None:
                 print(f"    {_format_section_row(sec)}")
 
 
-def _report_rip_provenance(doc: dict, scope: str | None = None) -> None:
+def _report_provenance_summary(doc: dict, scope: str | None = None, *,
+                               label: str = "provenance") -> None:
     reasons = [r for r in (doc.get("reason_codes") or []) if r != "synthesized_stream0_mix"]
     if not reasons:
         reasons = list(doc.get("reason_codes") or [])
+    if (doc.get("confounders") or {}).get("unconfirmed_without_mix"):
+        reasons.append("pass --mix to confirm")
     reason_part = f" ({', '.join(reasons)})" if reasons else ""
     ref = doc.get("reference") or {}
     window = ""
     if scope == "excerpt" and ref.get("excerpt_duration") is not None:
         start = ref.get("excerpt_start") or 0.0
         window = f" [{_clock(start)}-{_clock(start + ref['excerpt_duration'])}]"
-    print(f"  provenance: {doc['verdict']}{reason_part}{window}")
+    print(f"  {label}: {doc['verdict']}{reason_part}{window}", flush=True)
+
+    mode = doc.get("mode")
+    if mode == "paired" and doc.get("verdict") != "likely_real":
+        standalone = (doc.get("measurements") or {}).get("standalone")
+        if isinstance(standalone, dict):
+            for name, sub in standalone.items():
+                sub_reasons = [r for r in (sub.get("reason_codes") or [])
+                               if r != "independent_residual_phase"]
+                sub_reason_part = f" ({', '.join(sub_reasons)})" if sub_reasons else ""
+                print(f"    {name}: {sub['verdict']}{sub_reason_part}", flush=True)
+                flagged_sub = [s for s in (sub.get("sections") or [])
+                               if s.get("verdict") == "likely_separated"]
+                for sec in flagged_sub[:4]:
+                    print(f"      {_format_section_row(sec)}", flush=True)
+                if len(flagged_sub) > 4:
+                    print(f"      ... {len(flagged_sub) - 4} more spans, "
+                          "run `bejeweled detect` for details", flush=True)
+
     if doc.get("verdict") == "inconclusive" and doc.get("sections"):
-        for sec in doc["sections"][:4]:
-            print(f"    {_format_section_row(sec)}")
-        if len(doc["sections"]) > 4:
-            print(f"    ... {len(doc['sections']) - 4} more spans, "
-                  "run `bejeweled detect` for details")
+        if mode == "standalone":
+            flagged = [s for s in doc["sections"] if s.get("verdict") == "likely_separated"]
+        else:
+            flagged = doc["sections"]
+        for sec in flagged[:4]:
+            print(f"    {_format_section_row(sec)}", flush=True)
+        if len(flagged) > 4:
+            print(f"    ... {len(flagged) - 4} more spans, "
+                  "run `bejeweled detect` for details", flush=True)
+
+
+def _report_rip_provenance(doc: dict, scope: str | None = None) -> None:
+    _report_provenance_summary(doc, scope, label="provenance")
+
+
+def _report_input_provenance(doc: dict, scope: str | None = None) -> None:
+    mode = doc.get("mode")
+    if mode == "standalone":
+        part = next(iter(doc.get("role_mapping") or {}), "part")
+        label = f"input {part}"
+    elif mode == "paired":
+        label = "input parts"
+    else:
+        label = "input stems"
+    _report_provenance_summary(doc, scope, label=label)
 
 
 def _report_provenance(payload: dict) -> None:

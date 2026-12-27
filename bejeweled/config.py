@@ -82,6 +82,16 @@ mark_titles = true
 # helped it, AC for an acapella and IN for an instrumental: (RF IN), (RF AC IN).
 mark_titles = true
 
+# Check input stems, instrumentals and acapellas for source-separation signatures
+# before separating: "excerpt" (80 seconds from 0:20), "full" (whole track), or "none".
+provenance = "excerpt"
+
+[local]
+# Check folders of stems and stem files passed to `bejeweled convert` for
+# source-separation signatures: "none" (default), "excerpt" (80 seconds from 0:20),
+# or "full" (whole track).
+provenance = "none"
+
 [analyze]
 # Give every stem file bejeweled writes a beat grid and section cues, as
 # `bejeweled analyze` does. Needs bejeweled installed with the grid extra.

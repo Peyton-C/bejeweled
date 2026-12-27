@@ -89,6 +89,9 @@ bejeweled writes them as 32-bit float WAV into a folder beside the stem file, or
 
 Stems from an AAC or Opus stem file have already been compressed, and writing them as WAV does not undo that.
 
+## Provenance
+`bejeweled convert` does not run separation detection by default, since converted folders may be your own DAW bounces or separations. Pass `--provenance excerpt` or `--provenance full`, or set `provenance` under `[local]` in the config, to check each converted file on the four-slot stem file it writes (or on the input `.stem.mp4`) and print the verdict without changing the file or its title marker. See [Separation detection](detect.md) for what each verdict means.
+
 ## Inside the file
 The format is thinly documented, so these are findings from reading real stem files.
 

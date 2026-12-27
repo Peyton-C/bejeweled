@@ -889,7 +889,7 @@ def _stereo_info(ffmpeg: str, name: str, path: str) -> dict:
 def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = None,
              acapella: str | None = None, separator: str = DEFAULT_SEPARATOR,
              model: str | None = None, device: str | None = None, progress=None,
-             ffmpeg: str | None = None) -> StemSet:
+             ffmpeg: str | None = None, on_aligned=None) -> StemSet:
     """Build a StemSet from any two or all of a song's mix, instrumental and acapella.
 
     With a mix, each part is lined up to it and brought to its level, and the mix is
@@ -922,6 +922,8 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
                 raise ValueError(f"the {name} against the mix: {e}") from None
             audio[name] = place(audio[name], offset, length)
             offsets[name] = offset / rate
+        if on_aligned is not None:
+            on_aligned(audio, rate)
         parts = {name: audio[name] for name in offsets}
         fitted = {name: fit_gain(audio["mix"], part) for name, part in parts.items()}
         levels = fit_levels(audio["mix"], parts, rate)
@@ -938,6 +940,8 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
     else:
         length = max(len(part) for part in audio.values())
         audio = {name: place(part, 0, length) for name, part in audio.items()}
+        if on_aligned is not None:
+            on_aligned(audio, rate)
 
     vocal, vocals_from, null_db = audio.get("acapella"), "acapella", None
     queue = {}

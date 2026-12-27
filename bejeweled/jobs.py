@@ -525,14 +525,30 @@ def detect_provenance(
     return docs[0] if len(docs) == 1 else {"results": docs}
 
 
-def festival_provenance_mode(mode: str | None, cfg: dict | None = None) -> str:
-    """Resolve the post-rip provenance check mode: explicit, config, or 'excerpt'."""
-    raw = (cfg or {}).get("festival", {}).get("provenance", "excerpt") if mode is None else mode
+def provenance_mode(mode: str | None, cfg: dict | None = None, *,
+                    section: str, default: str) -> str:
+    """Resolve a provenance check mode: explicit argument, `[section].provenance`, or default."""
+    raw = (cfg or {}).get(section, {}).get("provenance", default) if mode is None else mode
     if not isinstance(raw, str) or raw not in PROVENANCE_MODES:
         raise ValueError(
             f"unknown provenance mode {raw!r}, expected one of {', '.join(PROVENANCE_MODES)}"
         )
     return raw
+
+
+def festival_provenance_mode(mode: str | None, cfg: dict | None = None) -> str:
+    """Resolve the post-rip provenance check mode: explicit, config, or 'excerpt'."""
+    return provenance_mode(mode, cfg, section="festival", default="excerpt")
+
+
+def combine_provenance_mode(mode: str | None, cfg: dict | None = None) -> str:
+    """Resolve the pre-separation input provenance mode for `combine`: explicit, config, or 'excerpt'."""
+    return provenance_mode(mode, cfg, section="combine", default="excerpt")
+
+
+def convert_provenance_mode(mode: str | None, cfg: dict | None = None) -> str:
+    """Resolve the provenance check mode for `convert`: explicit, `[local].provenance`, or 'none'."""
+    return provenance_mode(mode, cfg, section="local", default="none")
 
 
 def _excerpt_window(duration_seconds: float | None, mode: str) -> tuple[float | None, float | None]:
@@ -549,6 +565,114 @@ def _excerpt_window(duration_seconds: float | None, mode: str) -> tuple[float | 
     return start, FESTIVAL_PROVENANCE_DURATION
 
 
+def _shift_provenance(doc: dict, offset_seconds: float) -> dict:
+    """Shift reported section and alignment timestamps into the source timeline."""
+    if not offset_seconds:
+        return doc
+
+    def shift_sections(sections):
+        if not isinstance(sections, list):
+            return
+        for sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            if sec.get("start") is not None:
+                sec["start"] = round(sec["start"] + offset_seconds, 3)
+            if sec.get("end") is not None:
+                sec["end"] = round(sec["end"] + offset_seconds, 3)
+
+    def shift_alignment(alignment):
+        if not isinstance(alignment, dict):
+            return
+        if "segments" in alignment:
+            for seg in alignment["segments"]:
+                if seg.get("start") is not None:
+                    seg["start"] = round(seg["start"] + offset_seconds, 4)
+                if seg.get("end") is not None:
+                    seg["end"] = round(seg["end"] + offset_seconds, 4)
+        else:
+            for sub in alignment.values():
+                if isinstance(sub, dict) and "segments" in sub:
+                    shift_alignment(sub)
+
+    shift_sections(doc.get("sections"))
+    shift_alignment(doc.get("alignment"))
+    nested = (doc.get("measurements") or {}).get("standalone")
+    if isinstance(nested, dict):
+        for sub in nested.values():
+            if isinstance(sub, dict):
+                shift_sections(sub.get("sections"))
+                shift_alignment(sub.get("alignment"))
+    return doc
+
+
+def check_stem_provenance(
+    path: str,
+    mode: str = "excerpt",
+    cfg: dict | None = None,
+    *,
+    stems: list[Stem] | None = None,
+    master: str | None = None,
+    ffmpeg: str | None = None,
+) -> dict | None:
+    """Run read-only provenance detection on a stem file or a folder of loose stems.
+
+    Returns None when `mode == 'none'`.
+    """
+    if mode not in PROVENANCE_MODES:
+        raise ValueError(
+            f"unknown provenance mode {mode!r}, expected one of {', '.join(PROVENANCE_MODES)}"
+        )
+    if mode == "none":
+        return None
+    from pcmusic import audio, provenance
+
+    from . import ffmpeg as ff
+
+    ffmpeg_bin = ff.find_ffmpeg(ffmpeg)
+
+    if stems is not None:
+        # Loose stem folders (e.g. Festival `--format files` or `combine` folder inputs)
+        # have no .stem.mp4 container. When both Lead and Vocals exist, Lead is lead
+        # guitar/synth rather than lead vocals, so map it to "other" explicitly.
+        durations = []
+        for stem in stems:
+            st = audio.streams(stem.path, ffmpeg=ffmpeg_bin)
+            if st and st[0].get("duration"):
+                durations.append(st[0]["duration"])
+        start, duration = _excerpt_window(min(durations) if durations else None, mode)
+        rate = provenance.RATE
+        s_idx = max(0, int(round((start or 0.0) * rate)))
+        e_idx = None if duration is None else s_idx + max(0, int(round(duration * rate)))
+        has_vocals = any(s.name.lower() == "vocals" for s in stems)
+        arrays = {}
+        roles = {}
+        for stem in stems:
+            arr = audio.read(stem.path, rate=rate, channels=2, ffmpeg=ffmpeg_bin)
+            arrays[stem.name] = arr[s_idx:e_idx]
+            roles[stem.name] = ("other" if has_vocals and stem.name == "Lead"
+                                else provenance.infer_role(stem.name))
+        stream0_mix = None
+        if master and os.path.isfile(master):
+            mix_arr = audio.read(master, rate=rate, channels=2, ffmpeg=ffmpeg_bin)
+            stream0_mix = mix_arr[s_idx:e_idx]
+        abs_path = os.path.abspath(path)
+        ref_info: dict = {"path": abs_path, "name": os.path.basename(abs_path), "kind": "files"}
+        if start is not None or duration is not None:
+            ref_info["excerpt_start"] = round(start or 0.0, 3)
+            ref_info["excerpt_duration"] = round(duration, 3) if duration is not None else None
+        res = provenance.detect_stem_set(
+            arrays, rate, stream0_mix=stream0_mix, roles=roles, reference_info=ref_info,
+        )
+        doc = _shift_provenance(res.to_dict(), start or 0.0)
+        return provenance.check(doc)
+
+    file_streams = audio.streams(path, ffmpeg=ffmpeg_bin)
+    durations = [s["duration"] for s in file_streams if s.get("duration")]
+    start, duration = _excerpt_window(min(durations) if durations else None, mode)
+    return detect_provenance(path, cfg, start=start, duration=duration, ffmpeg=ffmpeg_bin)
+
+
 def check_festival_provenance(
     path: str,
     mode: str = "excerpt",
@@ -561,51 +685,65 @@ def check_festival_provenance(
     unpacked stems folder (`--format files`). Returns None when `mode == 'none'`.
     """
     mode = festival_provenance_mode(mode, cfg)
+    return check_stem_provenance(path, mode, cfg, stems=stems, ffmpeg=ffmpeg)
+
+
+def check_assembly_provenance(
+    audio: dict,
+    rate: int,
+    mode: str = "excerpt",
+    *,
+    given: dict[str, str] | None = None,
+) -> dict | None:
+    """Run read-only provenance detection on already-aligned `combine assemble` inputs.
+
+    Checks `instrumental` or `acapella` standalone against `mix` when one part is given,
+    or runs paired detection on `acapella` and `instrumental` (anchored to `mix` when
+    present). Returns None when `mode == 'none'`.
+    """
+    if mode not in PROVENANCE_MODES:
+        raise ValueError(
+            f"unknown provenance mode {mode!r}, expected one of {', '.join(PROVENANCE_MODES)}"
+        )
     if mode == "none":
         return None
-    from pcmusic import audio, provenance
+    from pcmusic import provenance
 
-    from . import ffmpeg as ff
+    total_seconds = min(len(arr) for arr in audio.values()) / rate
+    start, duration = _excerpt_window(total_seconds, mode)
+    s_idx = max(0, int(round((start or 0.0) * rate)))
+    e_idx = None if duration is None else s_idx + max(0, int(round(duration * rate)))
+    sliced = {name: arr[s_idx:e_idx] for name, arr in audio.items()}
 
-    ffmpeg_bin = ff.find_ffmpeg(ffmpeg)
+    if "mix" in sliced:
+        mix_path = (given or {}).get("mix")
+        ref_info: dict = (
+            {"path": mix_path, "name": os.path.basename(mix_path), "kind": "external"}
+            if mix_path else {"kind": "external"}
+        )
+    else:
+        ref_info = {"kind": "none"}
+    if start is not None or duration is not None:
+        ref_info["excerpt_start"] = round(start or 0.0, 3)
+        ref_info["excerpt_duration"] = round(duration, 3) if duration is not None else None
 
-    if stems is not None:
-        # --format files writes five raw stems (Drums, Bass, Lead, Vocals, Other) with
-        # no .stem.mp4 container. Festival's Lead is lead guitar/synth rather than lead
-        # vocals, so map it to "other" explicitly to keep Vocals as the single vocal slot.
-        durations = []
-        for stem in stems:
-            st = audio.streams(stem.path, ffmpeg=ffmpeg_bin)
-            if st and st[0].get("duration"):
-                durations.append(st[0]["duration"])
-        start, duration = _excerpt_window(min(durations) if durations else None, mode)
-        rate = provenance.RATE
-        s_idx = max(0, int(round((start or 0.0) * rate)))
-        e_idx = None if duration is None else s_idx + max(0, int(round(duration * rate)))
-        arrays = {}
-        roles = {}
-        for stem in stems:
-            arr = audio.read(stem.path, rate=rate, channels=2, ffmpeg=ffmpeg_bin)
-            arrays[stem.name] = arr[s_idx:e_idx]
-            roles[stem.name] = "other" if stem.name == "Lead" else provenance.infer_role(stem.name)
-        abs_path = os.path.abspath(path)
-        ref_info: dict = {"path": abs_path, "name": os.path.basename(abs_path), "kind": "files"}
-        if start is not None or duration is not None:
-            ref_info["excerpt_start"] = round(start or 0.0, 3)
-            ref_info["excerpt_duration"] = round(duration, 3) if duration is not None else None
-        res = provenance.detect_stem_set(arrays, rate, roles=roles, reference_info=ref_info)
-        if start:
-            for sec in res.sections:
-                if sec.get("start") is not None:
-                    sec["start"] = round(sec["start"] + start, 3)
-                if sec.get("end") is not None:
-                    sec["end"] = round(sec["end"] + start, 3)
-        return provenance.check(res.to_dict())
+    if "instrumental" in sliced and "acapella" in sliced:
+        res = provenance.detect_paired(
+            sliced["acapella"], sliced["instrumental"], rate,
+            mix=sliced.get("mix"), muxed=False,
+            names=("acapella", "instrumental"),
+            roles={"acapella": "vocals", "instrumental": "other"},
+            reference_info=ref_info,
+        )
+    else:
+        part = "instrumental" if "instrumental" in sliced else "acapella"
+        res = provenance.detect_standalone(
+            sliced[part], sliced["mix"], rate,
+            candidate_name=part, reference_info=ref_info,
+        )
 
-    file_streams = audio.streams(path, ffmpeg=ffmpeg_bin)
-    durations = [s["duration"] for s in file_streams if s.get("duration")]
-    start, duration = _excerpt_window(min(durations) if durations else None, mode)
-    return detect_provenance(path, cfg, start=start, duration=duration, ffmpeg=ffmpeg_bin)
+    doc = _shift_provenance(res.to_dict(), start or 0.0)
+    return provenance.check(doc)
 
 
 def _four_stems(stem_set: StemSet, folder: str) -> StemSet:
@@ -667,7 +805,8 @@ def write_engine(stem_set: StemSet, track_path: str, target, merge) -> str:
 
 
 def stem_file_to_engine(path: str, cfg: dict, *, engine_library: str | None = None,
-                        engine_key: str | None = None) -> Written:
+                        engine_key: str | None = None,
+                        provenance: str | None = None) -> Written:
     """Give an existing NI stem file its Engine DJ stems.
 
     The stem file is left where it is and becomes the track Engine plays, so one
@@ -677,16 +816,22 @@ def stem_file_to_engine(path: str, cfg: dict, *, engine_library: str | None = No
 
     from .sources import local
 
+    prov_mode = convert_provenance_mode(provenance, cfg)
     target = engine_target("engine", cfg, engine_library, engine_key)
     path = os.path.abspath(path)
     with tempfile.TemporaryDirectory(prefix="bejeweled-") as work:
         stem_set = local.from_stem_file(path, work)
         stems = write_engine(stem_set, path, target, None)
+    if prov_mode != "none":
+        stem_set.extra["provenance"] = check_stem_provenance(path, prov_mode, cfg)
+        stem_set.extra["provenance_mode"] = prov_mode
     return Written(path, stem_set, stems)
 
 
 def stem_file_to_files(path: str, out_dir: str | None = None,
-                       parent: str | None = None) -> Written:
+                       parent: str | None = None, *,
+                       cfg: dict | None = None,
+                       provenance: str | None = None) -> Written:
     """Unpack an existing NI stem file into a folder of its four stems.
 
     The folder goes beside the stem file, or in `parent`, unless `out_dir` names it,
@@ -694,11 +839,16 @@ def stem_file_to_files(path: str, out_dir: str | None = None,
     """
     from .sources import local
 
+    prov_mode = convert_provenance_mode(provenance, cfg)
     path = os.path.abspath(path)
     base = os.path.basename(path)[:-len(".stem.mp4")]
     out_dir = os.path.abspath(out_dir) if out_dir else os.path.join(
         parent or os.path.dirname(path), f"{base} - stems")
-    return Written(out_dir, local.from_stem_file(path, out_dir))
+    stem_set = local.from_stem_file(path, out_dir)
+    if prov_mode != "none":
+        stem_set.extra["provenance"] = check_stem_provenance(path, prov_mode, cfg)
+        stem_set.extra["provenance_mode"] = prov_mode
+    return Written(out_dir, stem_set)
 
 
 # -------------------------------------------------------------------------- festival
@@ -866,7 +1016,8 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
                no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                palette: str | None = None, engine_library: str | None = None,
                engine_key: str | None = None, progress=None,
-               analyze: bool | None = None) -> Written:
+               analyze: bool | None = None, provenance: str | None = None,
+               on_provenance=None) -> Written:
     """Graft the vocal of an explicit mix into real stems of its clean edit.
 
     `stems` is a stem file or a folder of stems, and is never written to. The mix is
@@ -879,6 +1030,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
     from .sources import combine, local, separate
 
     fmt = _format(fmt, cfg)
+    prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
     separator = _separator(separator, cfg)
@@ -897,8 +1049,10 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
     donor_dir = os.path.join(work, ".donor")
 
     cover = None
+    input_prov = None
     try:
-        if local.is_stem_file(stems):
+        is_file = local.is_stem_file(stems)
+        if is_file:
             clean = local.from_stem_file(stems, work, ffmpeg)
             cover = separate._extract_cover(ffmpeg, stems, ff.probe(ffmpeg, stems), work)
             clean.cover = cover
@@ -907,6 +1061,16 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
             clean = _four_stems(local.from_folder(stems), stems)
             unpacked = []
         clean.require(combine.GRAFT_STEM)
+
+        if prov_mode != "none":
+            input_prov = check_stem_provenance(
+                stems, prov_mode, cfg,
+                stems=None if is_file else clean.stems,
+                master=None if is_file else clean.master,
+                ffmpeg=ffmpeg,
+            )
+            if on_provenance is not None:
+                on_provenance(input_prov, prov_mode)
 
         donor = separate.separate(
             mix, donor_dir, separator=separator,
@@ -924,6 +1088,10 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
         shutil.rmtree(work, ignore_errors=True)
         raise
     shutil.rmtree(donor_dir, ignore_errors=True)
+
+    if input_prov is not None:
+        stem_set.extra["input_provenance"] = input_prov
+        stem_set.extra["provenance_mode"] = prov_mode
 
     marker = None if no_suffix else suffix or config.title_suffix(
         combine.SOURCE_NAME, combine.title_marker(separator),
@@ -968,7 +1136,8 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
                 no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                 palette: str | None = None, engine_library: str | None = None,
                 engine_key: str | None = None, progress=None,
-                analyze: bool | None = None) -> Written:
+                analyze: bool | None = None, provenance: str | None = None,
+                on_provenance=None) -> Written:
     """Lay real stems along another version of the song, such as an extended mix.
 
     `stems` is a stem file or a folder of stems, and is never written to. Only what
@@ -982,6 +1151,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
     from .sources import combine, local, separate
 
     fmt = _format(fmt, cfg)
+    prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
     separator = _separator(separator, cfg)
@@ -997,8 +1167,10 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
     work = os.path.join(out_dir, f"{safe(base)} - extended")
 
     cover = None
+    input_prov = None
     try:
-        if local.is_stem_file(stems):
+        is_file = local.is_stem_file(stems)
+        if is_file:
             given = local.from_stem_file(stems, work, ffmpeg)
             cover = separate._extract_cover(ffmpeg, stems, ff.probe(ffmpeg, stems), work)
             given.cover = cover
@@ -1006,6 +1178,17 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
         else:
             given = _four_stems(local.from_folder(stems), stems)
             unpacked = []
+
+        if prov_mode != "none":
+            input_prov = check_stem_provenance(
+                stems, prov_mode, cfg,
+                stems=None if is_file else given.stems,
+                master=None if is_file else given.master,
+                ffmpeg=ffmpeg,
+            )
+            if on_provenance is not None:
+                on_provenance(input_prov, prov_mode)
+
         stem_set = combine.extend(
             given, mix, work, separator=separator,
             model=model or sep_cfg.get("model"),
@@ -1021,6 +1204,10 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
+
+    if input_prov is not None:
+        stem_set.extra["input_provenance"] = input_prov
+        stem_set.extra["provenance_mode"] = prov_mode
 
     # Nothing separated is real stems cut to another edit, which needs no marker of
     # its own beyond the one the stems carried
@@ -1055,7 +1242,8 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
                   fmt: str | None = None, codec: str | None = None,
                   palette: str | None = None, engine_library: str | None = None,
                   engine_key: str | None = None, progress=None,
-                  analyze: bool | None = None) -> Written:
+                  analyze: bool | None = None, provenance: str | None = None,
+                  on_provenance=None) -> Written:
     """Build stems from any two or all of a song's mix, instrumental and acapella.
 
     None of the three is written to. The mix, where there is one, is the mixdown.
@@ -1064,6 +1252,7 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
     from .sources import combine, separate
 
     fmt = _format(fmt, cfg)
+    prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
     separator = _separator(separator, cfg)
@@ -1072,12 +1261,25 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
     base = os.path.splitext(os.path.basename(next(iter(given.values()))))[0]
     work = os.path.join(out_dir, f"{safe(combine.plain_title(base))} - stems")
 
+    input_prov: dict | None = None
+
+    def _check_aligned(audio, rate):
+        nonlocal input_prov
+        input_prov = check_assembly_provenance(audio, rate, prov_mode, given=given)
+        if on_provenance is not None and input_prov is not None:
+            on_provenance(input_prov, prov_mode)
+
     stem_set = combine.assemble(
         work, **given, separator=separator,
         model=model or sep_cfg.get("model"),
         device=device or sep_cfg.get("device") or dm.default_device(),
         progress=progress,
+        on_aligned=_check_aligned if prov_mode != "none" else None,
     )
+
+    if input_prov is not None:
+        stem_set.extra["input_provenance"] = input_prov
+        stem_set.extra["provenance_mode"] = prov_mode
 
     if title:
         stem_set.title = title

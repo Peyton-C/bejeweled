@@ -1,5 +1,5 @@
 # Separation detection
-`bejeweled detect` checks whether stems carry the shared-phase signature left by source separation, and flags localized separated stretches such as grafts or separated samples. It only reads the audio and never writes to the input files. `bejeweled festival rip` also runs an excerpt check automatically after each download unless you pass `--provenance none`.
+`bejeweled detect` checks whether stems carry the shared-phase signature left by source separation, and flags localized separated stretches such as grafts or separated samples. It only reads the audio and never writes to the input files. `bejeweled festival rip` and `bejeweled combine` (`graft`, `extend`, `assemble`) run an excerpt check automatically unless you pass `--provenance none`, and `bejeweled convert` accepts `--provenance excerpt` or `--provenance full` to opt in.
 
 ```sh
 bejeweled detect track.stem.mp4
