@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 from . import demucs as dm
 from . import ffmpeg as ff
@@ -92,15 +93,23 @@ def separate(exe: str, inputs: list[str], out_dir: str, model: str = STEMS_MODEL
 
     scaled_dir = os.path.join(out_dir, "in")
     os.makedirs(scaled_dir, exist_ok=True)
-    gains, scaled = {}, []
-    for path in inputs:
+
+    def scale_in(path: str) -> tuple[str, float, str]:
         peak = _peak(ffmpeg, path)
         gain = _HEADROOM_PEAK / peak if peak else 1.0
         dst = os.path.join(scaled_dir, os.path.basename(path))
         ff.run([ffmpeg, "-v", "error", "-y", "-i", path, "-af", f"volume={gain!r}",
                 "-c:a", "pcm_f32le", dst])
-        gains[path] = gain
-        scaled.append(dst)
+        return path, gain, dst
+
+    if len(inputs) == 1:
+        prepared = [scale_in(inputs[0])]
+    else:
+        workers = min(len(inputs), os.cpu_count() or 4, 8)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            prepared = list(pool.map(scale_in, inputs))
+    gains = {path: gain for path, gain, _ in prepared}
+    scaled = [dst for _, _, dst in prepared]
 
     raw_dir = os.path.join(out_dir, "raw")
     cmd = [exe, *scaled, "-m", model, "--model_file_dir", models,
@@ -110,24 +119,37 @@ def separate(exe: str, inputs: list[str], out_dir: str, model: str = STEMS_MODEL
     dm.run(cmd, progress, len(inputs), env=dm.environment(),
            name="audio-separator", error=AudioSeparatorError)
 
+    raw_files = sorted(os.listdir(raw_dir)) if os.path.isdir(raw_dir) else []
     found = {}
+    to_restore = []
     for path in inputs:
         base = os.path.splitext(os.path.basename(path))[0]
         # Named <input>_(<Stem>)_<model>.wav, the stem's case varying by writer
         pattern = re.compile(re.escape(base) + r"_\((\w+)\)_.*\.wav$")
         stems = {}
-        for name in sorted(os.listdir(raw_dir)) if os.path.isdir(raw_dir) else []:
+        for name in raw_files:
             match = pattern.match(name)
             if not match:
                 continue
             stem = match.group(1).lower()
             out = os.path.join(out_dir, f"{base}.{stem}.wav")
-            ff.run([ffmpeg, "-v", "error", "-y", "-i", os.path.join(raw_dir, name),
-                    "-af", f"volume={1 / gains[path]!r}", "-c:a", "pcm_f32le", out])
+            to_restore.append((os.path.join(raw_dir, name), 1 / gains[path], out))
             stems[stem] = out
         if not stems:
             raise AudioSeparatorError(f"audio-separator wrote no stems for {path}")
         found[path] = stems
+
+    def scale_out(item: tuple[str, float, str]) -> None:
+        src, inv_gain, out = item
+        ff.run([ffmpeg, "-v", "error", "-y", "-i", src,
+                "-af", f"volume={inv_gain!r}", "-c:a", "pcm_f32le", out])
+
+    if len(to_restore) == 1:
+        scale_out(to_restore[0])
+    elif to_restore:
+        workers = min(len(to_restore), os.cpu_count() or 4, 8)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(scale_out, to_restore))
     return found
 
 

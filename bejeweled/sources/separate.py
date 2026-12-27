@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 
 from .. import demucs as dm
 from .. import ffmpeg as ff
@@ -278,39 +279,45 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     mix_dir = os.path.join(scratch, "mix")
     os.makedirs(mix_dir, exist_ok=True)
     try:
-        # Folded to float so a sum over 0 dBFS reaches demucs intact rather than
-        # clipped, and so every group is cut from the same decode
-        submixes = {}
-        for name, channels in plan.items():
-            out = os.path.join(mix_dir, f"{name}.wav")
-            ff.run([ffmpeg, "-v", "error", "-y", "-i", path, "-map", f"0:{stream['index']}",
-                    "-af", pan_filter(layout, channels),
-                    "-c:a", "pcm_f32le", out])
-            submixes[name] = out
+        # Folded to float so a sum over 0 dBFS reaches the separator intact rather than
+        # clipped, and in one FFmpeg pass for multichannel renders so a 16-channel file
+        # is decoded once instead of five times
+        submixes, master_scratch = _fold_submixes(
+            ffmpeg, path, stream["index"], layout, plan, mix_dir, scratch
+        )
 
         separated = _run_separator(separator, list(submixes.values()),
                                    os.path.join(scratch, "sep"), model, device, progress,
                                    ffmpeg, demucs, audio_separator)
 
-        stems = []
-        for stem_name in separated[submixes[next(iter(plan))]]:
+        stem_names = list(separated[submixes[next(iter(plan))]])
+        stem_outputs = []
+        to_mix = []
+        for stem_name in stem_names:
             parts = [part for sub in submixes.values() for part in separated[sub][stem_name]]
             name = stem_name.capitalize()
             out = os.path.join(work_dir, f"{name}.wav")
             if len(parts) == 1:
                 os.replace(parts[0], out)
             else:
-                ff.mix(ffmpeg, parts, out, ["-c:a", "pcm_f32le"])
-            stems.append(Stem(name=name, path=out))
+                to_mix.append((parts, out))
+            stem_outputs.append((name, out))
+        if len(to_mix) == 1:
+            ff.mix(ffmpeg, to_mix[0][0], to_mix[0][1], ["-c:a", "pcm_f32le"])
+        elif to_mix:
+            with ThreadPoolExecutor(max_workers=min(len(to_mix), os.cpu_count() or 4)) as pool:
+                list(pool.map(
+                    lambda item: ff.mix(ffmpeg, item[0], item[1], ["-c:a", "pcm_f32le"]),
+                    to_mix,
+                ))
+        stems = [Stem(name=name, path=out) for name, out in stem_outputs]
 
         # The stereo file is its own mixdown. A render's mixdown is the plain fold of
         # every channel, which the stems approximate and the groups sum to exactly.
         master = path
-        if len(plan) > 1:
+        if master_scratch is not None:
             master = os.path.join(work_dir, "Master.wav")
-            ff.run([ffmpeg, "-v", "error", "-y", "-i", path, "-map", f"0:{stream['index']}",
-                    "-af", pan_filter(layout, list(range(len(LAYOUTS[layout])))),
-                    "-c:a", "pcm_f32le", master])
+            os.replace(master_scratch, master)
     except BaseException:
         shutil.rmtree(scratch, ignore_errors=True)
         if not os.listdir(work_dir):
@@ -340,6 +347,33 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         source=source,
         extra={"layout": layout, "groups": list(plan), "separator": separator},
     )
+
+
+def _fold_submixes(ffmpeg: str, path: str, stream_index: int, layout: str,
+                   plan: dict[str, list[int]], mix_dir: str, scratch: str
+                   ) -> tuple[dict[str, str], str | None]:
+    """Fold every channel group (and the full mixdown for multichannel) to float WAV."""
+    if len(plan) == 1:
+        name, channels = next(iter(plan.items()))
+        out = os.path.join(mix_dir, f"{name}.wav")
+        ff.run([ffmpeg, "-v", "error", "-y", "-i", path, "-map", f"0:{stream_index}",
+                "-af", pan_filter(layout, channels), "-c:a", "pcm_f32le", out])
+        return {name: out}, None
+
+    items = [(name, channels, os.path.join(mix_dir, f"{name}.wav"))
+             for name, channels in plan.items()]
+    master_scratch = os.path.join(scratch, "Master.wav")
+    all_outputs = items + [("master", list(range(len(LAYOUTS[layout]))), master_scratch)]
+    splits = "".join(f"[s{i}]" for i in range(len(all_outputs)))
+    filters = [f"[0:{stream_index}]asplit={len(all_outputs)}{splits}"]
+    cmd = [ffmpeg, "-v", "error", "-y", "-i", path]
+    maps = []
+    for i, (_, channels, out) in enumerate(all_outputs):
+        filters.append(f"[s{i}]{pan_filter(layout, channels)}[o{i}]")
+        maps += ["-map", f"[o{i}]", "-c:a", "pcm_f32le", out]
+    cmd += ["-filter_complex", ";".join(filters), *maps]
+    ff.run(cmd)
+    return {name: out for name, _, out in items}, master_scratch
 
 
 def _run_separator(separator, inputs, out_dir, model, device, progress,
