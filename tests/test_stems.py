@@ -1,7 +1,7 @@
 """The StemSet model and its folding onto NI's four slots."""
 import pytest
 
-from bejeweled.stems import NI_SLOTS, Stem, StemSet
+from pcmusic.stems import NI_SLOTS, Stem, StemSet
 
 
 @pytest.fixture

@@ -6,11 +6,12 @@ import os
 import sys
 import tempfile
 
+from pcmusic.stems import NI_SLOTS
+
 from . import __version__, config, jobs, palette as pal
 from .demucs import DemucsError
 from .ffmpeg import FFmpegError
 from .sources.separate import DEFAULT_SEPARATOR, LAYOUTS, SEPARATORS
-from .stems import NI_SLOTS
 from .writers import ni_stem
 
 
@@ -638,7 +639,7 @@ def _convert_one(target, args, cfg):
     if suffix:
         stem_set.title = f"{stem_set.title} {suffix}"
     if cfg.get("metadata", {}).get("write_comment", True):
-        stem_set.comment = stem_set.describe_source(__version__)
+        stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 
     out_path = os.path.join(
         os.path.dirname(os.path.normpath(target)) or ".",
@@ -669,8 +670,7 @@ def _analyze(args) -> int:
         raise ValueError("--no-grid and --no-sections leave nothing to do")
     if args.no_grid and args.tempo:
         raise ValueError("--double and --half change the grid, which --no-grid leaves alone")
-    from .beatgrid import GridError
-    from .mixxx import MixxxError
+    from pcmusic.mixxx import MixxxError
 
     cfg = config.load()
     failed = []
@@ -683,11 +683,11 @@ def _analyze(args) -> int:
                 sections=not args.no_sections, mixxx=args.mixxx,
                 mixxx_library=args.mixxx_library, replace_grid=args.replace_grid,
                 replace_cues=args.replace_cues, tempo=args.tempo, phrases=args.phrases)
-        except (GridError, MixxxError):
-            # Beat This missing or Mixxx open, which every file after would meet too
+        except MixxxError:
+            # Mixxx open or library missing, which every file after would meet too
             raise
         except (FFmpegError, ValueError, RuntimeError, FileNotFoundError) as e:
-            if len(args.files) == 1:
+            if len(args.files) == 1 or "Beat This" in str(e):
                 raise
             print(f"  error: {e}", file=sys.stderr)
             failed.append(path)
@@ -711,7 +711,9 @@ def _report_analysis(result, sections: bool = True) -> None:
             line += ", then " + ", ".join(f"{c['bpm']:.2f} at {_clock(c['time'])}"
                                          for c in grid.changes)
         print(line)
-        for start, end, first, last in grid.moving():
+        for stretch in result.drift:
+            start, end = stretch["seconds"]
+            first, last = stretch["bpm"]
             print(f"  follows the music {_clock(start)}-{_clock(end)}, {first:.1f} to {last:.1f} BPM")
         if not result.downbeat_found:
             print("  no downbeat heard, check bar one")

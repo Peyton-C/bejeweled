@@ -6,7 +6,7 @@ import pytest
 
 from bejeweled import jobs, mcp
 from bejeweled.sources import festival
-from bejeweled.stems import StemSet
+from pcmusic.stems import StemSet
 
 TRACKS = [
     {"sid": "a1", "title": "Kill Bill", "artist": "SZA", "year": 2022, "bpm": 89,

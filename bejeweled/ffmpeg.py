@@ -1,28 +1,26 @@
-"""Locating and driving FFmpeg."""
+"""Locating and driving FFmpeg, built on pcmusic.ffmpeg."""
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 
-
-class FFmpegError(RuntimeError):
-    """An FFmpeg invocation failed, carrying the tail of its output."""
+from pcmusic import ffmpeg as _ff
+from pcmusic.ffmpeg import FFmpegError
 
 
 def find_ffmpeg(explicit: str | None = None) -> str:
-    """Resolve an FFmpeg to use, preferring whatever is already on PATH.
-
-    A binary on PATH is the right architecture by definition, which a bundled one is
-    not - shipping an x86_64 build to an Apple Silicon machine is how this breaks.
-    """
-    for candidate in (explicit, os.environ.get("BEJEWELED_FFMPEG"), shutil.which("ffmpeg")):
+    """Resolve an FFmpeg to use: `explicit`, then BEJEWELED_FFMPEG, then pcmusic's own
+    resolution (PCMUSIC_FFMPEG, then PATH)."""
+    for candidate in (explicit, os.environ.get("BEJEWELED_FFMPEG")):
         if candidate and _runs(candidate):
             return candidate
-    raise FFmpegError(
-        "FFmpeg not found. Install it (brew install ffmpeg / apt install ffmpeg) "
-        "or set BEJEWELED_FFMPEG to its path."
-    )
+    try:
+        return _ff.find_ffmpeg()
+    except FFmpegError:
+        raise FFmpegError(
+            "FFmpeg not found. Install it (brew install ffmpeg / apt install ffmpeg) "
+            "or set BEJEWELED_FFMPEG to its path."
+        ) from None
 
 
 def _runs(path: str) -> bool:
@@ -37,25 +35,12 @@ def _runs(path: str) -> bool:
 
 def find_ffprobe(ffmpeg: str) -> str:
     """The ffprobe that shipped alongside this FFmpeg, falling back to PATH."""
-    sibling = os.path.join(os.path.dirname(ffmpeg), "ffprobe")
-    for candidate in (sibling, shutil.which("ffprobe")):
-        if candidate and _runs(candidate):
-            return candidate
-    raise FFmpegError("ffprobe not found. It ships with FFmpeg, so reinstalling FFmpeg should fix it.")
+    return _ff.find_ffprobe(ffmpeg)
 
 
 def probe(ffmpeg: str, path: str) -> dict:
     """ffprobe's view of a file: its streams, and its format-level tags."""
-    import json
-
-    # Kept apart from stderr, which run() merges in, so a failure is not reported
-    # with ffprobe's empty JSON wrapped around it
-    result = subprocess.run([find_ffprobe(ffmpeg), "-v", "error", "-show_streams",
-                             "-show_format", "-of", "json", path], capture_output=True)
-    if result.returncode != 0:
-        lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise FFmpegError("\n".join(lines[-12:]) or f"exit {result.returncode}")
-    return json.loads(result.stdout)
+    return _ff.probe(path, ffmpeg=ffmpeg)
 
 
 def run(cmd: list[str]) -> subprocess.CompletedProcess:

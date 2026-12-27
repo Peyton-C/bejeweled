@@ -15,9 +15,11 @@ import os
 import struct
 import tempfile
 
+from pcmusic import mp4tags, stemfile
+from pcmusic.stems import NI_SLOTS, StemSet
+
 from .. import ffmpeg as ff
 from .. import palette as pal
-from ..stems import NI_SLOTS, StemSet
 
 # Required by the spec, but every value can stay inert
 NEUTRAL_DSP = {
@@ -29,8 +31,6 @@ NEUTRAL_DSP = {
     "limiter": {"enabled": False, "release": 1.0, "threshold": 0, "ceiling": 0},
 }
 
-_CONTAINERS = {b"moov", b"udta"}
-
 CODEC_ARGS = {
     "aac": ["-c:a", "aac", "-b:a", "256k"],
     "alac": ["-c:a", "alac"],
@@ -39,46 +39,9 @@ CODEC_ARGS = {
     "wav": ["-c:a", "pcm_s16le"],
 }
 
-
-# ---------------------------------------------------------------------------- read
-
-def read_metadata(path: str) -> dict | None:
-    """Return the parsed moov/udta/stem JSON, or None if there is no stem atom."""
-    raw = _find_atom(path, b"stem")
-    return json.loads(raw.decode("utf-8")) if raw else None
-
-
-def _find_atom(path: str, wanted: bytes) -> bytes | None:
-    with open(path, "rb") as f:
-        f.seek(0, 2)
-        size = f.tell()
-        f.seek(0)
-        return _scan(f, size, wanted)
-
-
-def _scan(f, end: int, wanted: bytes) -> bytes | None:
-    while f.tell() < end:
-        start = f.tell()
-        header = f.read(8)
-        if len(header) < 8:
-            return None
-        box_size, kind = struct.unpack(">I4s", header)
-        if box_size == 1:
-            box_size = struct.unpack(">Q", f.read(8))[0]
-        elif box_size == 0:
-            box_size = end - start
-        if box_size < 8:
-            return None
-        if kind == wanted:
-            f.seek(start + 8)
-            return f.read(box_size - 8)
-        if kind in _CONTAINERS:
-            f.seek(start + 8)
-            found = _scan(f, start + box_size, wanted)
-            if found is not None:
-                return found
-        f.seek(start + box_size)
-    return None
+read_metadata = stemfile.manifest
+inject_itunes_tags = mp4tags.write_tags
+read_freeform = mp4tags.read_freeform
 
 
 # --------------------------------------------------------------------------- write
@@ -129,7 +92,7 @@ def write(stem_set: StemSet, out_path: str, codec: str = "aac", sample_rate: int
              cover=stem_set.cover, tags=tags)
 
     if bpm or key:
-        inject_itunes_tags(
+        mp4tags.write_tags(
             out_path,
             freeform={"initialkey": key, "BPM": bpm},
             # tmpo only holds a whole number; the exact value is in the freeform BPM
@@ -249,145 +212,6 @@ def inject_metadata(path: str, metadata: dict) -> None:
 
     with open(path, "wb") as f:
         f.write(data)
-
-
-# ------------------------------------------------------------------- iTunes metadata
-
-# `data` box payload types, from the QuickTime metadata spec
-_TYPE_UTF8 = 1
-_TYPE_INT = 21
-
-_ITUNES_MEAN = b"com.apple.iTunes"
-
-
-def inject_itunes_tags(path: str, freeform: dict[str, str] | None = None,
-                       bpm: int | None = None, mean: str = "com.apple.iTunes") -> None:
-    """Write tags into moov/udta/meta/ilst that FFmpeg will not write itself.
-
-    FFmpeg's MP4 muxer silently drops BPM and musical key, which are the two tags DJ
-    software most wants. Both go in here directly: BPM as the standard `tmpo` atom, and
-    anything else as a freeform atom under `mean`, which for iTunes is where TagLib -
-    and so Mixxx and Traktor - looks for `initialkey`. A tag already in the file under
-    the same name is replaced, so writing again never leaves two.
-    """
-    mean_bytes = mean.encode("utf-8")
-    boxes = b""
-    replaced: set[bytes] = set()
-    if bpm:
-        boxes += _box(b"tmpo", _data_box(struct.pack(">H", int(bpm)), _TYPE_INT))
-        replaced.add(b"tmpo")
-    names = set()
-    for name, value in (freeform or {}).items():
-        if value:
-            boxes += _freeform_box(name, str(value), mean_bytes)
-            names.add(name.encode("utf-8"))
-    if not boxes:
-        return
-
-    with open(path, "rb") as f:
-        data = f.read()
-
-    ilst_path = _ilst(data, path)
-    ilst_start, ilst_size = ilst_path[-1]
-
-    kept = b""
-    pos = ilst_start + 8
-    while pos + 8 <= ilst_start + ilst_size:
-        size, kind = struct.unpack_from(">I4s", data, pos)
-        if size < 8:
-            break
-        child = data[pos:pos + size]
-        drop = kind in replaced or (kind == b"----" and _freeform_key(child) in
-                                    {(mean_bytes, n) for n in names})
-        if not drop:
-            kept += child
-        pos += size
-    body = kept + boxes
-    delta = len(body) - (ilst_size - 8)
-    data = data[:ilst_start + 8] + body + data[ilst_start + ilst_size:]
-    for start, size in ilst_path:
-        data = _set_size(data, start, size + delta)
-
-    with open(path, "wb") as f:
-        f.write(data)
-
-
-def read_freeform(path: str, mean: str = "com.apple.iTunes") -> dict[str, str]:
-    """Every freeform tag under `mean`, by name."""
-    with open(path, "rb") as f:
-        data = f.read()
-    try:
-        ilst_start, ilst_size = _ilst(data, path, create=False)[-1]
-    except RuntimeError:
-        return {}
-    found = {}
-    pos = ilst_start + 8
-    while pos + 8 <= ilst_start + ilst_size:
-        size, kind = struct.unpack_from(">I4s", data, pos)
-        if size < 8:
-            break
-        if kind == b"----":
-            child = data[pos:pos + size]
-            key = _freeform_key(child)
-            if key and key[0] == mean.encode("utf-8"):
-                value = _child(child, 8, len(child), b"data")
-                if value:
-                    # data carries type and locale ahead of the value
-                    found[key[1].decode("utf-8")] = child[value[0] + 16:value[0] + value[1]].decode("utf-8")
-        pos += size
-    return found
-
-
-def _freeform_key(box: bytes):
-    """The (mean, name) a freeform `----` box is filed under."""
-    mean = _child(box, 8, len(box), b"mean")
-    name = _child(box, 8, len(box), b"name")
-    if not mean or not name:
-        return None
-    # Both carry a 4-byte version/flags field ahead of the text
-    return (box[mean[0] + 12:mean[0] + mean[1]], box[name[0] + 12:name[0] + name[1]])
-
-
-def _ilst(data: bytes, path: str, create: bool = True):
-    """The boxes from moov down to ilst, as (start, size), outermost first."""
-    moov_start, moov_size = _top_level(data, b"moov")
-    if moov_start is None:
-        raise RuntimeError(f"{path}: no moov box")
-    mdat_start, _ = _top_level(data, b"mdat")
-    if create and mdat_start is not None and mdat_start > moov_start:
-        raise RuntimeError(
-            f"{path}: moov precedes mdat, so growing it would invalidate sample offsets "
-            "- remux without +faststart"
-        )
-    udta = _child(data, moov_start + 8, moov_start + moov_size, b"udta")
-    if udta is None:
-        raise RuntimeError(f"{path}: no udta box to hold metadata")
-    udta_start, udta_size = udta
-    meta = _child(data, udta_start + 8, udta_start + udta_size, b"meta")
-    if meta is None:
-        raise RuntimeError(f"{path}: no meta box - write standard tags first")
-    meta_start, meta_size = meta
-    # meta carries a 4-byte version/flags field ahead of its children
-    ilst = _child(data, meta_start + 12, meta_start + meta_size, b"ilst")
-    if ilst is None:
-        raise RuntimeError(f"{path}: no ilst box")
-    return [(moov_start, moov_size), udta, meta, ilst]
-
-
-def _box(kind: bytes, payload: bytes) -> bytes:
-    return struct.pack(">I4s", 8 + len(payload), kind) + payload
-
-
-def _data_box(payload: bytes, type_code: int) -> bytes:
-    # version/flags carry the payload type, then a 4-byte locale field
-    return _box(b"data", struct.pack(">II", type_code, 0) + payload)
-
-
-def _freeform_box(name: str, value: str, mean: bytes = _ITUNES_MEAN) -> bytes:
-    return _box(b"----",
-                _box(b"mean", struct.pack(">I", 0) + mean)
-                + _box(b"name", struct.pack(">I", 0) + name.encode("utf-8"))
-                + _data_box(value.encode("utf-8"), _TYPE_UTF8))
 
 
 def _top_level(data: bytes, wanted: bytes):

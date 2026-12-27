@@ -11,7 +11,7 @@ import struct
 import tempfile
 
 from .. import ffmpeg as ff
-from ..stems import StemSet
+from pcmusic.stems import StemSet
 from . import ni_stem
 
 # The order Engine reads the channel pairs in. Checked against Engine's own render of a

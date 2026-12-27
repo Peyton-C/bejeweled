@@ -7,7 +7,7 @@ import pytest
 
 from bejeweled import engine, jobs
 from bejeweled import ffmpeg as ff
-from bejeweled.stems import NI_SLOTS, Stem, StemSet
+from pcmusic.stems import NI_SLOTS, Stem, StemSet
 from bejeweled.writers import engine_stem, ni_stem
 
 # Any sixteen bytes do for a round trip. The real key is not in this repository.

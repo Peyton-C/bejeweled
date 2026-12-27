@@ -1,11 +1,12 @@
 [project]
 name = "bejeweled"
-version = "0.3.0"
+version = "0.4.0"
 description = "Split songs into stems, and author NI stem files from them"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"  # tomllib
 dependencies = [
+    "pcmusic",
     "requests>=2.31",
     "pycryptodome>=3.20",
     "numpy>=1.26",
@@ -13,7 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Beat This for beat grids. It brings torch, so it is left out unless asked for.
-grid = ["beat-this>=1.1.0"]
+grid = ["pcmusic[grid]"]
 
 [project.scripts]
 bejeweled = "bejeweled.cli:main"
@@ -24,6 +25,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["bejeweled"]
+
+[tool.uv.sources]
+pcmusic = { git = "https://github.com/Peyton-C/pcmusic_libs.git" }
 
 [dependency-groups]
 dev = ["pytest>=8.0"]

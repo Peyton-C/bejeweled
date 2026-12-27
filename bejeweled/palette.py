@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .stems import NI_SLOTS
+from pcmusic.stems import NI_SLOTS
 
 # WCAG 1.4.11 for user interface components and graphical objects
 MIN_CONTRAST = 3.0

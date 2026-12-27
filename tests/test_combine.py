@@ -4,10 +4,11 @@ import os
 import numpy as np
 import pytest
 
+from pcmusic.stems import Stem, StemSet
+
 from bejeweled import ffmpeg as ff
 from bejeweled import jobs
 from bejeweled.sources import combine
-from bejeweled.stems import Stem, StemSet
 
 RATE = 44100
 SECONDS = 40
@@ -84,7 +85,7 @@ def test_a_version_at_another_speed_is_refused(clean):
 # ------------------------------------------------------------------------- windows
 
 def _aligned(clean, donor):
-    return combine._shifted(donor, OFFSET, len(clean))
+    return combine.place(donor, OFFSET, len(clean))
 
 
 def test_only_the_swapped_word_is_a_window(clean, donor):

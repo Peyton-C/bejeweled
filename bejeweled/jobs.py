@@ -12,8 +12,9 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 
+from pcmusic.stems import Stem, StemSet
+
 from . import __version__, config
-from .stems import Stem, StemSet
 from .writers import engine_stem, ni_stem
 
 FORMATS = ("ni-stem", "engine", "files")
@@ -79,10 +80,13 @@ def write_ni(stem_set: StemSet, out_path: str, cfg: dict, *, merge=None, codec=N
 
 # --------------------------------------------------------------------------- analyze
 
-# Where bejeweled keeps the grids it has written to a file
+# Where bejeweled keeps the grids, sections and lyrics it writes to a file
 BEJEWELED_MEAN = "bejeweled"
 GRIDS_TAG = "grids"
 GRIDS_KEPT = 8
+SECTIONS_TAG = "sections"
+LYRICS_TAG = "lyrics"
+
 
 @dataclass
 class Analyzed:
@@ -92,6 +96,7 @@ class Analyzed:
     grid: object = None
     downbeat_found: bool = False
     off_grid: list = field(default_factory=list)
+    drift: list = field(default_factory=list)
     grid_error: str | None = None
     grid_source: str = "mix"
     lyrics: str | None = None
@@ -126,9 +131,11 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
     lyrics, `lyrics` or the file in the configured folder whose artist and title match.
     Only tags are rewritten, the audio is never touched.
     """
-    from . import beatgrid, serato
+    from pcmusic import gridfit, mp4tags, serato, tracking
+    from pcmusic import lyrics as lyr
+    from pcmusic import sections as sec
+
     from . import ffmpeg as ff
-    from . import sections as sec
     from .sources.separate import read_tags
 
     path = os.path.abspath(path)
@@ -145,7 +152,7 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
     library = None
     if mixxx:
         from . import mixxx as mx
-        library = mx.Library(mx.find_database(mixxx_library, cfg))
+        library = mx.open_library(mixxx_library, cfg)
         # Before the work, so an open Mixxx costs nothing
         library.check_closed()
 
@@ -156,57 +163,65 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
 
     if grid:
         try:
-            found = beatgrid.analyze(path, ffmpeg, device or cfg.get("analyze", {}).get("device", "cpu"))
+            found = tracking.analyze(
+                path, device=device or cfg.get("analyze", {}).get("device", "cpu"),
+                ffmpeg=ffmpeg,
+            )
             result.grid, result.downbeat_found = found.grid, found.downbeat_found
             result.off_grid = found.off_grid
+            result.drift = found.drift
             result.grid_source = found.source
             if tempo in (2, 0.5):
-                result.grid = beatgrid.rescale(found.grid, tempo, duration)
-                result.off_grid = beatgrid.off_grid(found.beats, result.grid)
-        except beatgrid.GridError as e:
+                result.grid = gridfit.rescale(found.grid, tempo, duration)
+                result.off_grid = gridfit.off_grid(found.beats, result.grid)
+                result.drift = [{**s, "bpm": [round(b * tempo, 2) for b in s["bpm"]]}
+                                for s in found.drift]
+        except ValueError as e:
+            result.grid_error = str(e)
+        except RuntimeError as e:
             if "Beat This" in str(e):
                 raise
             result.grid_error = str(e)
 
     if sections:
         tags = read_tags(info)
-        result.lyrics = lyrics or sec.find_lyrics(
+        result.lyrics = lyrics or lyr.find_saved(
             os.path.expanduser(cfg.get("lyrics", {}).get("folder", "")), tags["artist"], tags["title"])
         if result.lyrics:
             try:
-                found_lyrics = sec.read_lyrics(result.lyrics, duration)
+                found_lyrics = lyr.read_saved(result.lyrics, duration)
                 result.cues = sec.to_cues(sec.sections_of(found_lyrics), result.grid,
                                           duration, phrases=phrases)
                 # A song with no lyrics, or lyrics for another edit, keeps the ones it had
-                ni_stem.inject_itunes_tags(path, mean=BEJEWELED_MEAN, freeform={
-                    sec.LYRICS_TAG: sec.lyrics_tag(found_lyrics),
-                    sec.SECTIONS_TAG: result.cues and sec.sections_tag(
+                mp4tags.write_tags(path, mean=BEJEWELED_MEAN, freeform={
+                    LYRICS_TAG: lyr.bejeweled_tag(found_lyrics),
+                    SECTIONS_TAG: result.cues and sec.sections_tag(
                         result.cues, duration, on_grid=result.grid is not None)})
-            except sec.LyricsError as e:
+            except lyr.LyricsError as e:
                 result.lyrics_error = str(e)
 
-    held = ni_stem.read_freeform(path, serato.MEAN)
+    held = mp4tags.read_freeform(path, serato.MEAN)
     # The grids bejeweled wrote before, which is how a lock it caused is told apart
     # from one set by hand. A file analysed again after Mixxx imported it holds a
     # newer grid than Mixxx's, so the last few are kept, not only the latest.
-    written = ni_stem.read_freeform(path, BEJEWELED_MEAN).get(GRIDS_TAG, "").split()
+    written = mp4tags.read_freeform(path, BEJEWELED_MEAN).get(GRIDS_TAG, "").split()
     # A file analysed before the history was kept holds its grid only in the Serato tag
     current = "".join(held.get(serato.BEATGRID, "").split())
     ours = []
     for tag in dict.fromkeys(written + ([current] if current else [])):
         try:
-            ours.append(beatgrid.from_markers(*serato.read_beatgrid(tag)).beat_times(duration))
+            ours.append(serato.read_grid(tag).beat_times(duration))
         except (ValueError, struct.error, IndexError):
             continue
 
     tags = {}
     if result.grid is not None:
-        tags[serato.BEATGRID] = serato.beatgrid(result.grid.markers(), result.grid.tempos[-1])
+        tags[serato.BEATGRID] = serato.grid_tag(result.grid)
         # One line each, so the Serato base64 loses its line breaks
         latest = "".join(tags[serato.BEATGRID].split())
         history = [tag for tag in written if tag != latest][-(GRIDS_KEPT - 1):] + [latest]
-        ni_stem.inject_itunes_tags(path, freeform={GRIDS_TAG: "\n".join(history)},
-                                   mean=BEJEWELED_MEAN)
+        mp4tags.write_tags(path, freeform={GRIDS_TAG: "\n".join(history)},
+                           mean=BEJEWELED_MEAN)
     existing = held.get(serato.MARKERS2)
     try:
         held_cues = serato.read_markers2(existing)[0] if existing else []
@@ -221,14 +236,14 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
             others if len(others) != len(held_cues) else None,
             bpm_lock=True if result.grid is not None else None, existing=existing)
     if tags:
-        ni_stem.inject_itunes_tags(path, freeform=tags, mean=serato.MEAN)
+        mp4tags.write_tags(path, freeform=tags, mean=serato.MEAN)
     if result.grid is not None:
         bpm = f"{result.grid.bpm:.6f}".rstrip("0").rstrip(".")
-        ni_stem.inject_itunes_tags(path, freeform={"BPM": bpm}, bpm=round(result.grid.bpm))
+        mp4tags.write_tags(path, freeform={"BPM": bpm}, bpm=round(result.grid.bpm))
 
     if library is not None:
         from . import mixxx as mx
-        kept, result.left_out = sec.fit(result.cues, mx.SECTION_CUES)
+        kept, result.left_out = sec.fit_cues(result.cues, mx.SECTION_CUES)
         result.mixxx = library.write(path, result.grid, duration, kept, ours=ours,
                                      replace_grid=replace_grid, replace_cues=replace_cues)
     return result
@@ -367,7 +382,7 @@ def rip_festival(track: dict, out_dir: str, cfg: dict, *, keys: str | None = Non
         trim_countin=trim_countin and fest_cfg.get("trim_countin", True),
     )
     if cfg.get("metadata", {}).get("write_comment", True):
-        stem_set.comment = stem_set.describe_source(__version__)
+        stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 
     if fmt == "files":
         return Written(work, stem_set)
@@ -456,7 +471,7 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
     if marker:
         stem_set.title = f"{stem_set.title} {marker}"
     if cfg.get("metadata", {}).get("write_comment", True):
-        stem_set.comment = stem_set.describe_source(__version__)
+        stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 
     if fmt == "files":
         return Written(work, stem_set)
@@ -553,7 +568,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
     stem_set.source = (f"{report.stem.lower()} grafted in {len(report.windows)} places "
                        f"from {donor.source}")
     if cfg.get("metadata", {}).get("write_comment", True):
-        stem_set.comment = stem_set.describe_source(__version__)
+        stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 
     grafted = stem_set.require(report.stem).path
     if fmt == "files":
@@ -648,7 +663,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
     named = title or mix_title or os.path.splitext(os.path.basename(mix))[0]
     stem_set.title = combine.mark_title(named, marker, carry_from=given.title)
     if cfg.get("metadata", {}).get("write_comment", True):
-        stem_set.comment = stem_set.describe_source(__version__)
+        stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 
     if fmt == "files":
         return Written(work, stem_set)
@@ -705,7 +720,7 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
     if marker:
         stem_set.title = f"{stem_set.title} {marker}"
     if cfg.get("metadata", {}).get("write_comment", True):
-        stem_set.comment = stem_set.describe_source(__version__)
+        stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 
     if fmt == "files":
         return Written(work, stem_set)

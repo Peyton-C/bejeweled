@@ -8,7 +8,7 @@ import pytest
 
 from bejeweled import ffmpeg as ff
 from bejeweled import palette as pal
-from bejeweled.stems import NI_SLOTS, Stem, StemSet
+from pcmusic.stems import NI_SLOTS, Stem, StemSet
 from bejeweled.writers import ni_stem
 
 
@@ -169,10 +169,10 @@ def test_stem_atom_still_readable_after_itunes_tags(tmp_path, stem_set):
 
 def test_source_description_records_tool_and_origin():
     s = StemSet(title="T", stems=[], source="Fortnite Festival")
-    assert s.describe_source("0.1.0") == "bejeweled 0.1.0 | source: Fortnite Festival"
+    assert s.describe_source("bejeweled 0.1.0") == "bejeweled 0.1.0 | source: Fortnite Festival"
 
     bare = StemSet(title="T", stems=[])
-    assert bare.describe_source("0.1.0") == "bejeweled 0.1.0"
+    assert bare.describe_source("bejeweled 0.1.0") == "bejeweled 0.1.0"
 
 
 def _audio_bytes(path):

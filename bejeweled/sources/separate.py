@@ -23,7 +23,7 @@ import shutil
 from .. import demucs as dm
 from .. import ffmpeg as ff
 from .. import roformer as rf
-from ..stems import Stem, StemSet
+from pcmusic.stems import Stem, StemSet
 
 # roformer runs BS-Roformer-SW alone. hybrid takes the vocals with a RoFormer vocal
 # model and splits what is left with demucs: +0.52 dB over htdemucs on average against

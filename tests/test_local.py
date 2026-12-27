@@ -1,8 +1,10 @@
 """Folders of stems, from four files to a whole multitrack."""
 import pytest
 
+from pcmusic import multitrack
+from pcmusic.stems import NI_SLOTS
+
 from bejeweled.sources import local
-from bejeweled.stems import NI_SLOTS
 
 
 @pytest.fixture
@@ -60,7 +62,7 @@ def test_a_multitrack_is_placed_by_the_words_in_its_names(folder):
     ("Beat Voc Stem", "Vocals"),
 ])
 def test_names_from_real_multitracks_land_in_their_slot(name, slot):
-    assert local._slot_by_words(local._words(name)) == slot
+    assert multitrack._slot_by_words(multitrack._words(name)) == slot
 
 
 def test_a_name_with_no_known_word_goes_in_other_and_is_reported(folder):
