@@ -101,6 +101,8 @@ class Analyzed:
     grid_source: str = "mix"
     lyrics: str | None = None
     lyrics_error: str | None = None
+    sections_source: str | None = None
+    sections_error: str | None = None
     cues: list = field(default_factory=list)
     left_out: list = field(default_factory=list)
     mixxx: dict | None = None
@@ -119,7 +121,8 @@ def after_write(stem_set: StemSet, out_path: str, cfg: dict, analyze: bool | Non
 
 
 def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None = None,
-                 sections: bool = True, mixxx: bool | None = None,
+                 sections: bool = True, audio_sections: bool | None = None,
+                 structure_model: str | None = None, mixxx: bool | None = None,
                  mixxx_library: str | None = None, replace_grid: bool = False,
                  replace_cues: bool = False, tempo: float | None = None,
                  phrases: bool = False, device: str | None = None) -> Analyzed:
@@ -127,8 +130,10 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
     section cues into Mixxx's library.
 
     The grid is Beat This's, fitted to a tempo with changes and following the music
-    where it drifts, doubled or halved by `tempo`. The sections come from Apple Music's
-    lyrics, `lyrics` or the file in the configured folder whose artist and title match.
+    where it drifts, doubled or halved by `tempo`. Sections come from Apple Music's
+    lyrics (`lyrics` or the match in the configured folder), falling back to audio
+    structure analysis on a stem file when no matching lyrics exist unless
+    `audio_sections` is False, or using audio directly when `audio_sections` is True.
     Only tags are rewritten, the audio is never touched.
     """
     from pcmusic import gridfit, mp4tags, serato, tracking
@@ -145,6 +150,8 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
         raise ValueError(f"{os.path.basename(path)} is not an MP4, and only MP4s carry these tags")
     if tempo not in (None, 1, 2, 0.5):
         raise ValueError("the grid is doubled or halved")
+    if lyrics and audio_sections is True:
+        raise ValueError("pass either lyrics or audio_sections, not both")
 
     mixxx_cfg = cfg.get("mixxx", {})
     if mixxx is None:
@@ -159,14 +166,12 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
     ffmpeg = ff.find_ffmpeg()
     info = ff.probe(ffmpeg, path)
     duration = float(info.get("format", {}).get("duration") or 0)
+    analyze_device = device or cfg.get("analyze", {}).get("device", "cpu")
     result = Analyzed(path)
 
     if grid:
         try:
-            found = tracking.analyze(
-                path, device=device or cfg.get("analyze", {}).get("device", "cpu"),
-                ffmpeg=ffmpeg,
-            )
+            found = tracking.analyze(path, device=analyze_device, ffmpeg=ffmpeg)
             result.grid, result.downbeat_found = found.grid, found.downbeat_found
             result.off_grid = found.off_grid
             result.drift = found.drift
@@ -184,21 +189,47 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
             result.grid_error = str(e)
 
     if sections:
-        tags = read_tags(info)
-        result.lyrics = lyrics or lyr.find_saved(
-            os.path.expanduser(cfg.get("lyrics", {}).get("folder", "")), tags["artist"], tags["title"])
-        if result.lyrics:
+        if audio_sections is not True:
+            tags = read_tags(info)
+            result.lyrics = lyrics or lyr.find_saved(
+                os.path.expanduser(cfg.get("lyrics", {}).get("folder", "")), tags["artist"], tags["title"])
+            if result.lyrics:
+                try:
+                    found_lyrics = lyr.read_saved(result.lyrics, duration)
+                    result.cues = sec.to_cues(sec.sections_of(found_lyrics), result.grid,
+                                              duration, phrases=phrases)
+                    result.sections_source = "lyrics"
+                    # A song with no lyrics, or lyrics for another edit, keeps the ones it had
+                    mp4tags.write_tags(path, mean=BEJEWELED_MEAN, freeform={
+                        LYRICS_TAG: lyr.bejeweled_tag(found_lyrics),
+                        SECTIONS_TAG: result.cues and sec.sections_tag(
+                            result.cues, duration, on_grid=result.grid is not None)})
+                except lyr.LyricsError as e:
+                    result.lyrics_error = str(e)
+
+        # Fall back to audio structure detection when no matching lyrics exist, unless
+        # the caller explicitly passed --lyrics (so a bad lyrics file stays an error).
+        use_audio = (audio_sections is True
+                     or (audio_sections is None and result.sections_source is None
+                         and not (lyrics and result.lyrics_error)))
+        if use_audio:
+            from . import structure
+
+            model_name = structure_model or cfg.get("analyze", {}).get(
+                "structure_model", structure.DEFAULT_MODEL)
             try:
-                found_lyrics = lyr.read_saved(result.lyrics, duration)
-                result.cues = sec.to_cues(sec.sections_of(found_lyrics), result.grid,
-                                          duration, phrases=phrases)
-                # A song with no lyrics, or lyrics for another edit, keeps the ones it had
-                mp4tags.write_tags(path, mean=BEJEWELED_MEAN, freeform={
-                    LYRICS_TAG: lyr.bejeweled_tag(found_lyrics),
-                    SECTIONS_TAG: result.cues and sec.sections_tag(
-                        result.cues, duration, on_grid=result.grid is not None)})
-            except lyr.LyricsError as e:
-                result.lyrics_error = str(e)
+                predicted = structure.analyze(path, model=model_name, device=analyze_device,
+                                              ffmpeg=ffmpeg)
+                result.cues = sec.to_cues(predicted, result.grid, duration, phrases=phrases)
+                result.sections_source = "audio"
+                if result.cues:
+                    mp4tags.write_tags(path, mean=BEJEWELED_MEAN, freeform={
+                        SECTIONS_TAG: sec.sections_tag(
+                            result.cues, duration, on_grid=result.grid is not None)})
+            except structure.StructureError as e:
+                if audio_sections is True and "PyTorch" in str(e):
+                    raise
+                result.sections_error = str(e)
 
     held = mp4tags.read_freeform(path, serato.MEAN)
     # The grids bejeweled wrote before, which is how a lock it caused is told apart

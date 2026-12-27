@@ -201,6 +201,36 @@ def test_analyze_reports_drift_and_instrumental_source(capsys):
     assert "follows the music 3:00.0-3:30.0, 117.0 to 82.5 BPM" in out
 
 
+def test_analyze_falls_back_to_audio_sections_when_lyrics_missing(song, monkeypatch):
+    from pcmusic.sections import Section
+
+    from bejeweled import structure
+
+    found = _fit(Grid(120, 0.5))
+    monkeypatch.setattr(tracking, "analyze", lambda *a, **k: found)
+    monkeypatch.setattr(
+        structure, "analyze",
+        lambda *a, **k: [Section("Intro", 0.5), Section("Verse", 2.4), Section("Chorus", 6.6)],
+    )
+
+    result = jobs.analyze_file(song, {})
+    assert result.sections_source == "audio"
+    assert [(c.label, c.start) for c in result.cues] == [("Intro", 0.5), ("Verse", 2.5), ("Chorus", 6.5)]
+    tags = mp4tags.read_freeform(song, jobs.BEJEWELED_MEAN)
+    assert jobs.SECTIONS_TAG in tags and jobs.LYRICS_TAG not in tags
+
+
+def test_analyze_no_audio_sections_skips_fallback(song, monkeypatch):
+    from bejeweled import structure
+
+    found = _fit(Grid(120, 0.5))
+    monkeypatch.setattr(tracking, "analyze", lambda *a, **k: found)
+    monkeypatch.setattr(structure, "analyze", lambda *a, **k: pytest.fail("should not run audio structure"))
+
+    result = jobs.analyze_file(song, {}, audio_sections=False)
+    assert result.sections_source is None and result.cues == []
+
+
 def test_analyze_only_takes_mp4s(tmp_path):
     flac = tmp_path / "a.flac"
     flac.write_bytes(b"")

@@ -184,6 +184,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "(default: the match in the folder under [lyrics])")
     p_an.add_argument("--no-grid", action="store_true", help="leave the beat grid alone")
     p_an.add_argument("--no-sections", action="store_true", help="add no section cues")
+    p_an.add_argument("--audio-sections", action=argparse.BooleanOptionalAction, default=None,
+                      help="detect sections from the stem audio with allin1 instead of "
+                           "Apple Music lyrics, or --no-audio-sections to skip the fallback "
+                           "when lyrics are missing")
     p_an.add_argument("--phrases", action="store_true",
                       help="a cue for every block of lines Apple times, Verse 1a, Verse 1b, "
                            "rather than one for each section")
@@ -670,6 +674,10 @@ def _analyze(args) -> int:
         raise ValueError("--no-grid and --no-sections leave nothing to do")
     if args.no_grid and args.tempo:
         raise ValueError("--double and --half change the grid, which --no-grid leaves alone")
+    if args.no_sections and args.audio_sections is True:
+        raise ValueError("--audio-sections adds sections, which --no-sections leaves alone")
+    if args.lyrics and args.audio_sections is True:
+        raise ValueError("--lyrics and --audio-sections pick two sources for sections")
     from pcmusic.mixxx import MixxxError
 
     cfg = config.load()
@@ -680,14 +688,15 @@ def _analyze(args) -> int:
         try:
             result = jobs.analyze_file(
                 path, cfg, grid=not args.no_grid, lyrics=args.lyrics,
-                sections=not args.no_sections, mixxx=args.mixxx,
-                mixxx_library=args.mixxx_library, replace_grid=args.replace_grid,
-                replace_cues=args.replace_cues, tempo=args.tempo, phrases=args.phrases)
+                sections=not args.no_sections, audio_sections=args.audio_sections,
+                mixxx=args.mixxx, mixxx_library=args.mixxx_library,
+                replace_grid=args.replace_grid, replace_cues=args.replace_cues,
+                tempo=args.tempo, phrases=args.phrases)
         except MixxxError:
             # Mixxx open or library missing, which every file after would meet too
             raise
         except (FFmpegError, ValueError, RuntimeError, FileNotFoundError) as e:
-            if len(args.files) == 1 or "Beat This" in str(e):
+            if len(args.files) == 1 or "Beat This" in str(e) or "PyTorch" in str(e):
                 raise
             print(f"  error: {e}", file=sys.stderr)
             failed.append(path)
@@ -726,18 +735,25 @@ def _report_analysis(result, sections: bool = True) -> None:
         print(f"  no grid: {result.grid_error}")
     if not sections:
         return _report_mixxx(result.mixxx)
-    if result.lyrics_error:
-        print(f"  no sections: {result.lyrics_error}")
-    elif not result.lyrics:
-        print("  no sections, no lyrics found for it")
-    elif not result.cues:
-        print("  no sections, the lyrics have none")
-    else:
-        print("  " + ", ".join(f"{cue.label or '?'} {_clock(cue.start)}" for cue in result.cues))
+    if result.cues:
+        if result.lyrics_error and result.sections_source == "audio":
+            print(f"  skipped lyrics ({result.lyrics_error}), using audio")
+        origin = " (from audio)" if result.sections_source == "audio" else ""
+        print("  " + ", ".join(f"{cue.label or '?'} {_clock(cue.start)}" for cue in result.cues)
+              + origin)
         if result.left_out:
             print(f"  past hotcue 32, left out: {', '.join(result.left_out)}")
         if result.mixxx is None:
             print("  sections go into Mixxx's library, on hotcues 9 to 32, with --mixxx")
+    elif result.lyrics_error:
+        print(f"  no sections: {result.lyrics_error}")
+    elif result.sections_error:
+        print(f"  no sections: {result.sections_error}")
+    elif not result.lyrics and result.sections_source is None:
+        print("  no sections, no lyrics found for it")
+    else:
+        print("  no sections, the lyrics have none" if result.sections_source == "lyrics"
+              else "  no sections found in the audio")
     _report_mixxx(result.mixxx)
 
 

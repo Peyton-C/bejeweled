@@ -35,13 +35,15 @@ The grid keeps its downbeats, and doubling puts a beat exactly halfway between e
 ## Sections
 Sections come from Apple Music's lyrics, as OutOfTheWoods saves them. Point `folder` under `[lyrics]` at where it saves them, and bejeweled finds a song's lyrics by its artist and title, ignoring any title marker. Pass `--lyrics` to give one file's directly.
 
+When a stem file has no matching lyrics, or its lyrics are timed to another edit such as a Festival cut or an extended mix, bejeweled falls back to predicting sections from the four stems with allin1's model. Pass `--audio-sections` to use the audio even when lyrics exist, or `--no-audio-sections` to use lyrics only. By default bejeweled runs allin1's 8-fold `harmonix-all` ensemble, downloading its checkpoints on first use; set `structure_model = "harmonix-fold0"` under `[analyze]` for a faster single fold. Audio section detection uses PyTorch from the `grid` extra and needs no separate allin1, natten or madmom install.
+
 Section cues go on hotcues 9 to 32 in Mixxx's library, written with `--mixxx`, so hotcues 1 to 8, the ones skins and controllers show, stay free for your own. They are not written into the file as cues, since Mixxx imports a file's cues onto 1 to 8, and a section cue an earlier bejeweled put in a file is taken out of it. The sections and the lyrics go into the file in atoms of their own, for other software to read.
 
 Apple labels the sung parts of a song and times them to the word, so the labels can be trusted, but nothing between them is labelled. Apple splits a section into blocks of a few lines, and bejeweled gives each section one cue. Pass `--phrases` for a cue on every block, lettered within its section: Verse 1a, Verse 1b. bejeweled adds an Intro when more than a bar plays before anything is sung. Repeats of a part in a row are one cue, and a part that comes back is numbered, Chorus 1, Chorus 2. Each cue moves to the nearest bar line, since a sung part often starts on a pickup before it.
 
-Lyrics only fit the edit Apple streams. bejeweled refuses lyrics whose length differs from the file's by more than a second, which is what a Festival cut or an extended mix looks like, and leaves that file without sections.
+Lyrics only fit the edit Apple streams. bejeweled refuses lyrics whose length differs from the file's by more than a second, which is what a Festival cut or an extended mix looks like.
 
-A song with no lyrics keeps the section cues it already had.
+A file with no sections found keeps the ones it already had.
 
 | Part | Colour |
 | --- | --- |

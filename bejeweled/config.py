@@ -87,8 +87,12 @@ mark_titles = true
 # `bejeweled analyze` does. Needs bejeweled installed with the grid extra.
 on_write = false
 
-# Beat This's device: cpu, cuda or mps.
+# Beat This's and allin1's device: cpu, cuda or mps.
 # device = "cpu"
+
+# allin1 model for section cues from the audio when a stem file has no matching
+# lyrics: "harmonix-all" (8-fold ensemble) or "harmonix-fold0".."harmonix-fold7".
+# structure_model = "harmonix-all"
 
 [lyrics]
 # Where OutOfTheWoods saves Apple Music lyrics, for section cues. A song's lyrics are
