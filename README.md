@@ -40,6 +40,7 @@ bejeweled convert track.stem.mp4 --format files     # unpack it into separate st
 bejeweled info track.stem.mp4        # show a stem file's metadata
 
 bejeweled analyze track.stem.mp4     # a beat grid and section cues, for Mixxx
+bejeweled detect track.stem.mp4      # check whether stems come from source separation
 
 bejeweled festival list                  # browse Fortnite Festival's catalogue
 bejeweled festival list "chappell roan"
@@ -50,7 +51,7 @@ bejeweled festival rip "Kill Bill" --format engine  # also into an Engine DJ lib
 bejeweled festival rip "Kill Bill" --no-suffix      # drop the title marker
 ```
 
-`bejeweled mcp` runs it as an MCP server, so an agent can search Festival, download tracks and separate songs. See [MCP server](docs/mcp.md).
+`bejeweled mcp` runs it as an MCP server, so an agent can search Festival, download tracks, separate songs and check stem provenance. See [MCP server](docs/mcp.md).
 
 Each source is its own subcommand, so `bejeweled festival --help` lists what Festival takes. Settings that would otherwise be typed every time live in a config file, written with `bejeweled config --init`.
 
@@ -64,6 +65,7 @@ Each source is its own subcommand, so `bejeweled festival --help` lists what Fes
 | [Native Instruments stems](docs/ni.md) | What a `.stem.mp4` contains, which codecs work where, and what bejeweled writes inside it |
 | [Engine DJ](docs/engine.md) | Adding a song to an Engine DJ library with its stems, and what a `.stems` file contains |
 | [Beat grids and sections](docs/analyze.md) | Beat grids that follow the music, as tags Mixxx imports, and section cues from Apple Music's lyrics on hotcues 9 and up in Mixxx's library |
+| [Separation detection](docs/detect.md) | Checking whether a stem file, loose pair or standalone stem comes from source separation |
 | [MCP server](docs/mcp.md) | Running bejeweled as a server for an agent, and the tools it offers |
 
 ## Colours

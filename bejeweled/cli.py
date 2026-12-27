@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -209,6 +210,23 @@ def build_parser() -> argparse.ArgumentParser:
                       help="replace hotcues 9 to 32 in Mixxx's library that bejeweled did "
                            "not set, which are otherwise kept")
 
+    p_det = sub.add_parser("detect", help="check whether stems come from source separation")
+    p_det.add_argument("files", nargs="+", metavar="file",
+                       help="a .stem.mp4, a single stem with --reference, or two loose stems")
+    p_det.add_argument("-r", "--reference", action="append", metavar="MIX",
+                       help="reference mix to score against; repeat to score multiple "
+                            "references separately (e.g. stereo and Atmos)")
+    p_det.add_argument("--streams", metavar="A,B",
+                       help="two audio stream indices in one muxed container, e.g. 1,2")
+    p_det.add_argument("--mix-stream", type=int, metavar="N",
+                       help="mix audio stream index in the same container, for --streams")
+    p_det.add_argument("--start", type=float, metavar="SECONDS",
+                       help="start of the excerpt to analyse, in seconds")
+    p_det.add_argument("--duration", type=float, metavar="SECONDS",
+                       help="length of the excerpt to analyse, in seconds")
+    p_det.add_argument("--json", action="store_true",
+                       help="print the raw pcmusic.provenance JSON report")
+
     p_color = sub.add_parser("recolor", help="restyle existing stem files in place")
     p_color.add_argument("files", nargs="+")
     p_color.add_argument("--palette", required=True,
@@ -239,8 +257,8 @@ def main(argv: list[str] | None = None) -> int:
         handler = {"graft": _graft, "extend": _extend, "assemble": _assemble}[args.action]
     else:
         handler = {
-            "separate": _separate, "convert": _convert, "analyze": _analyze, "recolor": _recolor,
-            "palette": _palette, "info": _info, "config": _config, "mcp": _mcp,
+            "separate": _separate, "convert": _convert, "analyze": _analyze, "detect": _detect,
+            "recolor": _recolor, "palette": _palette, "info": _info, "config": _config, "mcp": _mcp,
         }[args.command]
 
     try:
@@ -412,7 +430,9 @@ def _separate_one(path, args, cfg) -> int:
 
 
 def _clock(seconds: float) -> str:
-    return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
+    tenths = round(seconds * 10)
+    minutes, rem = divmod(tenths, 600)
+    return f"{minutes}:{rem / 10:04.1f}"
 
 
 def _graft(args) -> int:
@@ -774,6 +794,222 @@ def _report_mixxx(done) -> None:
             elif done["kept_cues"]:
                 print(f"  kept the {done['kept_cues']} hotcues the track has on 9 to 32 in "
                       "Mixxx, pass --replace-cues to replace them")
+
+
+def _stream_pair(spec: str | None) -> tuple[int, int] | None:
+    """Two distinct non-negative stream indices from `--streams A,B`, or None."""
+    if spec is None:
+        return None
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 2:
+        raise ValueError("--streams takes two audio stream indices, such as 1,2")
+    try:
+        a, b = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise ValueError("--streams takes two integer stream indices, such as 1,2") from None
+    if a < 0 or b < 0 or a == b:
+        raise ValueError("--streams takes two distinct non-negative stream indices")
+    return (a, b)
+
+
+def _signed(val: float | None) -> str:
+    return "n/a" if val is None else f"{val:+.3f}"
+
+
+def _format_alignment(al: dict) -> str:
+    parts = []
+    if al.get("coherence") is not None:
+        coh = f"coherence {al['coherence']:.2f}"
+        if al.get("coherence_ratio") is not None:
+            coh += f" (ratio {al['coherence_ratio']:.2f})"
+        parts.append(coh)
+    else:
+        parts.append("coherence n/a")
+    if al.get("coverage") is not None:
+        parts.append(f"coverage {al['coverage'] * 100:.0f}%")
+    segs = [s for s in (al.get("segments") or []) if s.get("coherent")]
+    if len(segs) == 1:
+        seg = segs[0]
+        if seg.get("offset_ms") is not None:
+            parts.append(f"offset {seg['offset_ms']:+.2f} ms")
+        if seg.get("drift_ppm") is not None:
+            parts.append(f"drift {seg['drift_ppm']:+.1f} ppm")
+    elif len(segs) > 1:
+        drifts = [s["drift_ppm"] for s in segs if s.get("drift_ppm") is not None]
+        seg_info = f"{len(segs)} segments"
+        if drifts:
+            seg_info += f", drift {min(drifts):+.1f} to {max(drifts):+.1f} ppm"
+        parts.append(seg_info)
+    return ", ".join(parts)
+
+
+def _format_standalone_metrics(m: dict) -> str:
+    parts = [f"pa_wk {_signed(m.get('pa_wk'))}"]
+    if m.get("wk_side") is not None:
+        parts.append(f"wk_side {_signed(m['wk_side'])}")
+    if m.get("pa_wk_leak_rescored") is not None:
+        parts.append(f"leak {_signed(m['pa_wk_leak_rescored'])}")
+    if m.get("pa_wk_multiband") is not None:
+        parts.append(f"multiband {_signed(m['pa_wk_multiband'])}")
+    support = []
+    if m.get("n_eff") is not None:
+        support.append(f"n_eff {m['n_eff']:.1f}")
+    if m.get("active_seconds") is not None:
+        support.append(f"active {m['active_seconds']:.1f}s")
+    line = ", ".join(parts)
+    if support:
+        line += f" ({', '.join(support)})"
+    return line
+
+
+def _format_section_row(sec: dict, *, show_verdict: bool = True) -> str:
+    span = (f"{_clock(sec['start'])}-{_clock(sec['end'])}"
+            if sec.get("start") is not None and sec.get("end") is not None else "?")
+    label = sec.get("pair") or sec.get("stem") or ""
+    label_part = f"  {label}" if label else ""
+    if "pa_wk" in sec:
+        score_part = f"pa_wk {_signed(sec.get('pa_wk'))}"
+        if sec.get("wk_side") is not None:
+            score_part += f", wk_side {_signed(sec['wk_side'])}"
+    else:
+        score_part = f"pa {_signed(sec.get('pa'))}"
+        if sec.get("pa_side") is not None:
+            score_part += f", side {_signed(sec['pa_side'])}"
+    verdict = sec.get("verdict")
+    verdict_part = (f"  {verdict}" if show_verdict and verdict
+                    and not (verdict == "inconclusive"
+                             and sec.get("reason_codes") == ["localized_shared_phase"])
+                    else "")
+    sec_reasons = ", ".join(sec.get("reason_codes") or [])
+    return (f"{span}{label_part}{verdict_part}  {score_part}"
+            + (f"  [{sec_reasons}]" if sec_reasons else ""))
+
+
+def _report_standalone_sub(name: str, sub: dict, *, show_sections: bool = True) -> None:
+    sub_m = sub.get("measurements") or {}
+    print(f"  standalone {name}: {sub['verdict']}, {_format_standalone_metrics(sub_m)}")
+    sub_reasons = [r for r in (sub.get("reason_codes") or [])
+                   if r != "independent_residual_phase"]
+    if sub_reasons:
+        print(f"    reasons: {', '.join(sub_reasons)}")
+    if sub.get("alignment"):
+        print(f"    alignment: {_format_alignment(sub['alignment'])}")
+    if show_sections:
+        flagged = [s for s in (sub.get("sections") or [])
+                   if s.get("verdict") == "likely_separated"]
+        for sec in flagged:
+            print(f"    section: {_format_section_row(sec)}")
+
+
+def _report_provenance_one(doc: dict, *, show_full_ref: bool = False) -> None:
+    mode = doc["mode"]
+    print(f"verdict: {doc['verdict']} ({mode})")
+    ref = doc.get("reference")
+    if isinstance(ref, dict) and ref.get("kind") == "external":
+        ref_label = ref.get("path") if show_full_ref else (ref.get("name") or ref.get("path"))
+        if ref_label:
+            print(f"  reference: {ref_label}")
+    reasons = doc.get("reason_codes") or []
+    if reasons:
+        print(f"  reasons: {', '.join(reasons)}")
+
+    m = doc.get("measurements") or {}
+    if mode == "standalone":
+        print(f"  {_format_standalone_metrics(m)}")
+        if doc.get("alignment"):
+            print(f"  alignment: {_format_alignment(doc['alignment'])}")
+    elif mode == "paired":
+        parts = [f"pa {_signed(m.get('pa'))}"]
+        if m.get("pa_side") is not None:
+            parts.append(f"side {_signed(m['pa_side'])}")
+        if m.get("max_abs_pa") is not None:
+            parts.append(f"max|pa| {m['max_abs_pa']:.3f}")
+        if m.get("pa_leak_rescored") is not None:
+            parts.append(f"leak {_signed(m['pa_leak_rescored'])}")
+        if m.get("lag_ms") is not None:
+            parts.append(f"lag {m['lag_ms']:+.2f} ms")
+        support = []
+        if m.get("n_eff") is not None:
+            support.append(f"n_eff {m['n_eff']:.1f}")
+        if m.get("active_seconds") is not None:
+            support.append(f"active {m['active_seconds']:.1f}s")
+        line = ", ".join(parts)
+        if support:
+            line += f" ({', '.join(support)})"
+        print(f"  {line}")
+        for name, sub in (m.get("standalone") or {}).items():
+            # Paired mode keeps standalone sections nested under measurements.standalone
+            _report_standalone_sub(name, sub, show_sections=True)
+    elif mode == "stem_set":
+        pairs = m.get("pairs") or {}
+        width = max((len(k) for k in pairs), default=0)
+        for key, p in pairs.items():
+            print(f"  {key:<{width}}  pa {_signed(p.get('pa'))}  "
+                  f"side {_signed(p.get('pa_side'))}  leak {_signed(p.get('pa_leak_rescored'))}")
+        two = m.get("two_part")
+        if isinstance(two, dict):
+            print(f"  two-part ({two.get('vocal_slot')} vs backing): "
+                  f"pa {_signed(two.get('pa'))}, side {_signed(two.get('pa_side'))}, "
+                  f"leak {_signed(two.get('pa_leak_rescored'))}")
+        s0 = m.get("stream0_sum_check")
+        if isinstance(s0, dict) and s0.get("is_stem_sum"):
+            db = f" ({s0['residual_db']:.1f} dB residual)" if s0.get("residual_db") is not None else ""
+            print(f"  stream 0: synthesized stem sum{db}")
+        for name, sub in (m.get("standalone") or {}).items():
+            # stem_set already promotes standalone likely_separated spans to top-level sections
+            _report_standalone_sub(name, sub, show_sections=False)
+
+    sections = doc.get("sections") or []
+    if mode == "standalone":
+        flagged = [s for s in sections if s.get("verdict") == "likely_separated"
+                   or (len(sections) > 1 and "low_alignment_coherence" in (s.get("reason_codes") or []))]
+    else:
+        flagged = sections
+    if flagged:
+        # Full-song separated stem files can have dozens of flagged spans across six pairs;
+        # summarize them so the verdict stays visible, keeping full spans for localized hits.
+        if mode != "standalone" and doc.get("verdict") == "likely_separated" and len(flagged) > 6:
+            counts: dict[str, int] = {}
+            for sec in flagged:
+                key = sec.get("pair") or sec.get("stem") or "pair"
+                counts[key] = counts.get(key, 0) + 1
+            summary = ", ".join(f"{k}: {n}" for k, n in counts.items())
+            print(f"  sections: {len(flagged)} flagged spans ({summary}; pass --json for timestamps)")
+        else:
+            print("  sections:")
+            for sec in flagged:
+                print(f"    {_format_section_row(sec)}")
+
+
+def _report_provenance(payload: dict) -> None:
+    if "results" in payload:
+        docs = payload["results"]
+        names = [
+            (d.get("reference") or {}).get("name")
+            for d in docs
+            if isinstance(d.get("reference"), dict) and d["reference"].get("kind") == "external"
+        ]
+        show_full = len(names) != len(set(names))
+        for index, doc in enumerate(docs):
+            if index:
+                print()
+            _report_provenance_one(doc, show_full_ref=show_full)
+    else:
+        _report_provenance_one(payload)
+
+
+def _detect(args) -> int:
+    cfg = config.load()
+    streams = _stream_pair(args.streams)
+    payload = jobs.detect_provenance(
+        args.files, cfg, references=args.reference, streams=streams,
+        mix_stream=args.mix_stream, start=args.start, duration=args.duration,
+    )
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        _report_provenance(payload)
+    return 0
 
 
 def _recolor(args) -> int:

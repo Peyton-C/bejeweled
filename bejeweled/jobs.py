@@ -280,6 +280,248 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
     return result
 
 
+# --------------------------------------------------------------------------- detect
+
+_MAX_EXCERPT_SECONDS = 1e9  # prevents int(round(seconds * rate)) OverflowError
+
+
+def _is_stem_container(path: str) -> bool:
+    """Whether `path` is a multi-stem MP4 container (`.stem.mp4`/`.stem.m4a`, or an
+    MP4 carrying a Native Instruments `stem` box).
+    """
+    from pcmusic import stemfile
+
+    lower = path.lower()
+    if lower.endswith((".stem.mp4", ".stem.m4a")):
+        return True
+    if lower.endswith((".mp4", ".m4a")):
+        try:
+            return stemfile.manifest(path) is not None
+        except (OSError, ValueError):
+            return False
+    return False
+
+
+def _resolve_existing(raw: str | os.PathLike) -> str:
+    path = os.path.abspath(os.path.expanduser(os.fspath(raw)))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"no such file: {path}")
+    return path
+
+
+def _validate_excerpt(start: float | None, duration: float | None) -> tuple[float | None, float | None]:
+    import math
+
+    if start is not None:
+        if isinstance(start, bool):
+            raise ValueError("start must be a finite number >= 0")
+        try:
+            start = float(start)
+        except (TypeError, ValueError):
+            raise ValueError("start must be a finite number >= 0") from None
+        if not math.isfinite(start) or start < 0 or start > _MAX_EXCERPT_SECONDS:
+            raise ValueError("start must be a finite number >= 0")
+    if duration is not None:
+        if isinstance(duration, bool):
+            raise ValueError("duration must be a finite number > 0")
+        try:
+            duration = float(duration)
+        except (TypeError, ValueError):
+            raise ValueError("duration must be a finite number > 0") from None
+        if not math.isfinite(duration) or duration <= 0 or duration > _MAX_EXCERPT_SECONDS:
+            raise ValueError("duration must be a finite number > 0")
+    return start, duration
+
+
+def _validate_stream_index(value, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} must be a non-negative integer")
+    return value
+
+
+def _check_excerpt_bounds(path: str, stream_list: list[dict], indices: list[int],
+                          start: float | None) -> None:
+    """Reject a `start` offset at or past the end of any selected stream."""
+    if start is None or start <= 0:
+        return
+    durations = [stream_list[i]["duration"] for i in indices
+                 if i < len(stream_list) and stream_list[i].get("duration")]
+    if durations:
+        shortest = min(durations)
+        if start >= shortest:
+            raise ValueError(
+                f"start {start:g}s is at or past the end of "
+                f"{os.path.basename(path)} ({shortest:.1f}s)"
+            )
+
+
+def detect_provenance(
+    paths: str | os.PathLike | list[str] | tuple[str, ...],
+    cfg: dict | None = None,
+    *,
+    references: str | os.PathLike | list[str] | tuple[str, ...] | None = None,
+    streams: tuple[int, int] | list[int] | None = None,
+    mix_stream: int | None = None,
+    start: float | None = None,
+    duration: float | None = None,
+    ffmpeg: str | None = None,
+) -> dict:
+    """Run read-only stem separation detection via `pcmusic.provenance`.
+
+    Dispatches by input shape without touching any input file:
+    - one container with `streams=(a, b)` -> `analyze_muxed_pair`
+    - one `.stem.mp4` (or MP4 with a NI stem box or five audio streams) -> `analyze_stem_file`
+    - one single-stream candidate audio file + reference mix(es) -> `analyze_standalone`
+    - two single-stream loose stem files (+ optional reference mix(es)) -> `analyze_paired`
+
+    Returns the versioned `pcmusic.provenance` report dict for 0 or 1 reference mix.
+    When multiple reference mixes are supplied (e.g. stereo and Atmos), scores each
+    reference separately and returns `{"results": [...]}` in the order given rather
+    than picking the highest separation score.
+    """
+    from pcmusic import audio, provenance
+    from pcmusic.stems import NI_SLOTS
+
+    from . import ffmpeg as ff
+
+    _ = cfg
+    if isinstance(paths, (str, os.PathLike)):
+        raw_paths = [paths]
+    else:
+        raw_paths = list(paths)
+    if not 1 <= len(raw_paths) <= 2:
+        raise ValueError("pass a .stem.mp4, a candidate audio file with a reference mix, "
+                         "or two stem files")
+    resolved = [_resolve_existing(p) for p in raw_paths]
+
+    if references is None:
+        ref_list: list[str] = []
+    elif isinstance(references, (str, os.PathLike)):
+        ref_list = [_resolve_existing(references)]
+    else:
+        ref_list = [_resolve_existing(r) for r in references]
+
+    start, duration = _validate_excerpt(start, duration)
+
+    if streams is not None:
+        if len(resolved) != 1:
+            raise ValueError("streams selects two audio streams from one container, "
+                             "so pass a single file")
+        pair = list(streams)
+        if len(pair) != 2:
+            raise ValueError("streams must be two audio stream indices")
+        stream_a = _validate_stream_index(pair[0], "stream_a")
+        stream_b = _validate_stream_index(pair[1], "stream_b")
+        if stream_a == stream_b:
+            raise ValueError("streams must name two distinct audio stream indices")
+        if mix_stream is not None:
+            mix_stream = _validate_stream_index(mix_stream, "mix_stream")
+            if mix_stream in (stream_a, stream_b):
+                raise ValueError("mix_stream must differ from streams")
+            if ref_list:
+                raise ValueError("pass either mix_stream or references, not both")
+    elif mix_stream is not None:
+        raise ValueError("mix_stream requires streams")
+
+    # Reject stem containers in the two-file branch before invoking FFmpeg so a user
+    # passing two .stem.mp4 files is not silently scored on their stream-0 mixdowns.
+    if len(resolved) == 2:
+        containers = [os.path.basename(p) for p in resolved if _is_stem_container(p)]
+        if containers:
+            raise ValueError(
+                f"{', '.join(containers)} is a stem file; pass stem files one at a time "
+                "(two files are compared as a loose stem pair)"
+            )
+    elif streams is None and not ref_list and not _is_stem_container(resolved[0]):
+        # A five-stream MP4 without a stem box still needs probing; any other format
+        # cannot be a multi-stem container, so fail fast before resolving FFmpeg.
+        if not resolved[0].lower().endswith((".mp4", ".m4a")):
+            raise ValueError(
+                "standalone detection requires a reference mix, or pass a .stem.mp4 "
+                "or two stem files"
+            )
+
+    ffmpeg_bin = ff.find_ffmpeg(ffmpeg)
+
+    ref_streams = [audio.streams(ref, ffmpeg=ffmpeg_bin) for ref in ref_list]
+    for ref, st in zip(ref_list, ref_streams):
+        _check_excerpt_bounds(ref, st, [0], start)
+
+    results = []
+    if streams is not None:
+        file_streams = audio.streams(resolved[0], ffmpeg=ffmpeg_bin)
+        selected = [stream_a, stream_b] + ([mix_stream] if mix_stream is not None else [])
+        for idx in selected:
+            if idx >= len(file_streams):
+                raise ValueError(
+                    f"{os.path.basename(resolved[0])} has {len(file_streams)} audio "
+                    f"stream(s), so stream {idx} does not exist"
+                )
+        _check_excerpt_bounds(resolved[0], file_streams, selected, start)
+        pair_names = (f"stream {stream_a}", f"stream {stream_b}")
+        if ref_list:
+            for ref in ref_list:
+                results.append(provenance.analyze_muxed_pair(
+                    resolved[0], stream_a=stream_a, stream_b=stream_b,
+                    reference_mix_path=ref, start=start, duration=duration,
+                    names=pair_names, ffmpeg=ffmpeg_bin,
+                ))
+        else:
+            results.append(provenance.analyze_muxed_pair(
+                resolved[0], stream_a=stream_a, stream_b=stream_b,
+                mix_stream=mix_stream, start=start, duration=duration,
+                names=pair_names, ffmpeg=ffmpeg_bin,
+            ))
+    elif len(resolved) == 2:
+        for p in resolved:
+            st = audio.streams(p, ffmpeg=ffmpeg_bin)
+            if len(st) != 1:
+                raise ValueError(
+                    f"{os.path.basename(p)} has {len(st)} audio streams; loose paired "
+                    "detection takes single-stream files (use streams on a single "
+                    "multi-stream file instead)"
+                )
+            _check_excerpt_bounds(p, st, [0], start)
+        for ref in (ref_list or [None]):
+            results.append(provenance.analyze_paired(
+                resolved[0], resolved[1], mix_path=ref, start=start, duration=duration,
+                ffmpeg=ffmpeg_bin,
+            ))
+    else:
+        file_streams = audio.streams(resolved[0], ffmpeg=ffmpeg_bin)
+        is_boxless_ni = (
+            resolved[0].lower().endswith((".mp4", ".m4a"))
+            and len(file_streams) == len(NI_SLOTS) + 1
+        )
+        if _is_stem_container(resolved[0]) or is_boxless_ni:
+            _check_excerpt_bounds(resolved[0], file_streams, list(range(len(file_streams))), start)
+            for ref in (ref_list or [None]):
+                results.append(provenance.analyze_stem_file(
+                    resolved[0], reference_mix_path=ref, start=start, duration=duration,
+                    ffmpeg=ffmpeg_bin,
+                ))
+        elif len(file_streams) > 1:
+            raise ValueError(
+                f"{os.path.basename(resolved[0])} has {len(file_streams)} audio streams; "
+                "specify two streams to compare them as a muxed pair"
+            )
+        else:
+            if not ref_list:
+                raise ValueError(
+                    "standalone detection requires a reference mix, or pass a .stem.mp4 "
+                    "or two stem files"
+                )
+            _check_excerpt_bounds(resolved[0], file_streams, [0], start)
+            for ref in ref_list:
+                results.append(provenance.analyze_standalone(
+                    resolved[0], ref, start=start, duration=duration,
+                    ffmpeg=ffmpeg_bin,
+                ))
+
+    docs = [provenance.check(r.to_dict()) for r in results]
+    return docs[0] if len(docs) == 1 else {"results": docs}
+
+
 def _four_stems(stem_set: StemSet, folder: str) -> StemSet:
     """Refuse a multitrack where a combine needs one stem per slot."""
     if stem_set.extra.get("slots"):

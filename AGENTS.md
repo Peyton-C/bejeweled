@@ -144,7 +144,9 @@ to a track in a library, so `engine.py` owns the library and its database while
 
 `analyze` is neither a source nor a writer. It works on a stem file already written, of any origin, and only rewrites its tags, delegating beat grids (`pcmusic.tracking`, `pcmusic.gridfit`), Apple Music lyrics and sections (`pcmusic.lyrics`, `pcmusic.sections`), Serato and MP4 tags (`pcmusic.serato`, `pcmusic.mp4tags`), and Mixxx library writes (`pcmusic.mixxx`, configured through `mixxx.py`) to `pcmusic`. Beat This needs torch, so it is the `grid` extra (`pcmusic[grid]`) and imported only when a grid is wanted.
 
-`pcmusic` also supplies the `StemSet` model (`pcmusic.stems`), multitrack folder parsing (`pcmusic.multitrack`), NI manifest reading (`pcmusic.stemfile`), title markers (`pcmusic.markers`), and audio/FFmpeg primitives (`pcmusic.audio`, `pcmusic.ffmpeg`).
+`detect` is also read-only and sits beside `analyze` in `jobs.py`: it dispatches stem files, loose pairs, muxed stream pairs and standalone stems to `pcmusic.provenance` without modifying input files, shared by the CLI and the MCP server.
+
+`pcmusic` also supplies the `StemSet` model (`pcmusic.stems`), multitrack folder parsing (`pcmusic.multitrack`), NI manifest reading (`pcmusic.stemfile`), title markers (`pcmusic.markers`), separation detection (`pcmusic.provenance`), and audio/FFmpeg primitives (`pcmusic.audio`, `pcmusic.ffmpeg`).
 
 `jobs.py` runs a source through to a written file. The command line and the MCP server
 both call it, so neither carries its own copy of the pipeline, and a setting resolves

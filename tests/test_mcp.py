@@ -49,6 +49,9 @@ def test_initialize_answers_in_the_version_asked_for(talk):
     assert reply["result"]["protocolVersion"] == "2025-03-26"
     assert reply["result"]["serverInfo"]["name"] == "bejeweled"
     assert "tools" in reply["result"]["capabilities"]
+    instructions = reply["result"]["instructions"]
+    assert "are the real multitrack" not in instructions
+    assert "detect_provenance" in instructions
 
 
 def test_an_unknown_version_gets_the_newest_one_known(talk):
@@ -67,8 +70,10 @@ def test_notifications_get_no_reply_and_unknown_methods_an_error(talk):
 def test_tools_are_listed_with_schemas(talk):
     reply, = talk({"id": 1, "method": "tools/list"})
     tools = {t["name"]: t for t in reply["result"]["tools"]}
-    assert set(tools) == {"search_festival", "download_festival", "separate_song"}
+    assert set(tools) == {"search_festival", "download_festival", "separate_song",
+                          "detect_provenance"}
     assert tools["download_festival"]["inputSchema"]["required"] == ["id"]
+    assert tools["detect_provenance"]["inputSchema"]["required"] == ["paths"]
 
 
 def test_search_matches_every_word_in_title_or_artist(talk):
