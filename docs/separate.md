@@ -32,7 +32,7 @@ Choose with `--separator`, or `separator` under `[separate]` in the config.
 Neither separator is installed with bejeweled, because each brings several gigabytes of PyTorch with it. Install what your separator needs, and point `BEJEWELED_AUDIO_SEPARATOR` or `BEJEWELED_DEMUCS` at it if it is not on your `PATH`.
 
 ```sh
-uv tool install --python 3.13 "audio-separator[cpu]==0.47.0" --with audioread
+uv tool install --python 3.13 "audio-separator[cpu]==0.49.2" --with audioread
 uv tool install demucs --with soundfile
 ```
 
@@ -43,7 +43,7 @@ bejeweled downloads the models the first time they are needed, 700 MB for roform
 On Linux with an AMD GPU, install both against PyTorch's ROCm build instead, using the index URL the PyTorch install selector gives for your ROCm version. ROCm presents itself as `cuda`, so both pick the GPU without being told. bejeweled runs them with `MIOPEN_FIND_MODE=FAST` and `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, which make ROCm start and separate noticeably faster, unless you have set either yourself.
 
 ```sh
-uv tool install --python 3.13 "audio-separator[cpu]==0.47.0" --with audioread --index https://download.pytorch.org/whl/rocm7.1
+uv tool install --python 3.13 "audio-separator[cpu]==0.49.2" --with audioread --index https://download.pytorch.org/whl/rocm7.1
 uv tool install demucs --with soundfile --index https://download.pytorch.org/whl/rocm7.1
 ```
 

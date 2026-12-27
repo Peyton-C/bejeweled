@@ -24,7 +24,7 @@ SAMPLE_RATE = 44100
 
 # Not required but the version the workarounds and measurements were tested against,
 # so its the recomended version
-AUDIO_SEPARATOR_VERSION = "0.47.0"
+AUDIO_SEPARATOR_VERSION = "0.49.2"
 
 # Where the fold enters audio-separator, see separate()
 _HEADROOM_PEAK = 0.5
