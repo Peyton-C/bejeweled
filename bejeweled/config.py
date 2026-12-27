@@ -132,6 +132,10 @@ cover_art = true
 # Remove the metronome count-in that opens every Festival track. Detection is
 # conservative: a track it cannot read confidently is left untouched.
 trim_countin = true
+
+# Check downloaded Festival stems for source-separation signatures after ripping:
+# "excerpt" (80 seconds from 0:20), "full" (whole track), or "none".
+provenance = "excerpt"
 '''
 
 

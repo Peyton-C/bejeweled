@@ -108,22 +108,44 @@ def test_a_downloaded_track_is_found_and_not_fetched_again(talk, tmp_path, monke
 
 
 def test_download_writes_into_the_servers_folder_and_reports_progress(talk, tmp_path, monkeypatch):
-    def rip(track, out_dir, cfg, fmt, progress):
-        assert (out_dir, fmt) == (str(tmp_path), "ni-stem")
-        for done in (10, 10, 50, 100):
-            progress(done, 100)
+    def rip(track, out_dir, cfg, fmt, progress, provenance=None):
+        assert (out_dir, fmt, provenance) == (str(tmp_path), "ni-stem", "none")
+        if progress:
+            for done in (10, 10, 50, 100):
+                progress(done, 100)
         return jobs.Written(str(tmp_path / "x.stem.mp4"),
                             StemSet(title="Kill Bill (FN)", stems=[], extra={"countin": None}))
+    checked = []
+
+    def check_prov(path, mode, cfg):
+        checked.append((path, mode))
+        return {"verdict": "likely_real", "reason_codes": ["pairs_independent"]}
+
     monkeypatch.setattr(jobs, "rip_festival", rip)
+    monkeypatch.setattr(jobs, "check_festival_provenance", check_prov)
 
     messages = talk(call("download_festival", {"id": "a1"}, progressToken="tok"))
     got, failed = result(messages)
     assert not failed
     assert got["path"] == str(tmp_path / "x.stem.mp4")
     assert got["count_in"] == "left in"
+    assert got["provenance"] == {
+        "verdict": "likely_real",
+        "reason_codes": ["pairs_independent"],
+        "scope": "excerpt",
+    }
+    assert checked == [(str(tmp_path / "x.stem.mp4"), "excerpt")]
     progress = [m["params"] for m in messages if m.get("method") == "notifications/progress"]
     assert [p["progress"] for p in progress] == [10, 50, 100]
     assert progress[0] == {"progressToken": "tok", "progress": 10, "message": "downloading 10%"}
+
+    # provenance="none" skips the check; invalid provenance fails before ripping
+    got_none, failed = result(talk(call("download_festival", {"id": "a1", "provenance": "none"})))
+    assert not failed and "provenance" not in got_none
+    assert len(checked) == 1
+
+    err_text, failed = result(talk(call("download_festival", {"id": "a1", "provenance": "bogus"})))
+    assert failed and "unknown provenance mode" in err_text
 
 
 def test_progress_keeps_rising_across_stages(talk, tmp_path, monkeypatch):

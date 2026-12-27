@@ -66,7 +66,8 @@ TOOLS = [
     {
         "name": "download_festival",
         "description": "Download a Festival track and write it as a stem file. Returns its "
-                       "path, title, artist, BPM and key. Takes several seconds. A track "
+                       "path, title, artist, BPM, key and (unless `provenance` is `none`) a "
+                       "provenance verdict summary. Takes several seconds. A track "
                        "already downloaded is returned as it is, unless `overwrite` is set. "
                        "The metronome count-in Festival puts on every track is removed "
                        "where it can be found; `count_in` says whether it was.",
@@ -75,6 +76,13 @@ TOOLS = [
             "properties": {
                 "id": {"type": "string", "description": "A track id from search_festival"},
                 "overwrite": {"type": "boolean"},
+                "provenance": {
+                    "type": "string",
+                    "enum": list(jobs.PROVENANCE_MODES),
+                    "description": "Check ripped stems for source separation: excerpt "
+                                   "(80s from 0:20), full (whole track) or none. Default: "
+                                   "configured value, or excerpt",
+                },
             },
             "required": ["id"],
         },
@@ -359,6 +367,10 @@ class Server:
             raise ValueError(f"no Festival track with id {args.get('id')!r}, "
                              f"find one with search_festival")
         cfg = config.load()
+        raw_prov = args.get("provenance")
+        if raw_prov is not None and not isinstance(raw_prov, str):
+            raise ValueError("provenance must be one of excerpt, full or none")
+        prov_mode = jobs.festival_provenance_mode(raw_prov, cfg)
         path = jobs.festival_output(track, self.out_dir, cfg)
         result = self._describe(track, cfg)
         with self._lock(path):
@@ -371,9 +383,20 @@ class Server:
                     f"file by its title, so this one would replace it. Move that file, "
                     f"or pass overwrite to replace it")
             written = jobs.rip_festival(track, self.out_dir, cfg, fmt="ni-stem",
-                                        progress=self._progress(token, "downloading"))
+                                        progress=self._progress(token, "downloading"),
+                                        provenance="none")
+            prov_doc = None
+            if prov_mode != "none":
+                with self._separating:
+                    prov_doc = jobs.check_festival_provenance(written.path, prov_mode, cfg)
         result.update(path=written.path,
                       count_in="removed" if written.stem_set.extra.get("countin") else "left in")
+        if prov_doc is not None:
+            result["provenance"] = {
+                "verdict": prov_doc["verdict"],
+                "reason_codes": prov_doc["reason_codes"],
+                "scope": prov_mode,
+            }
         return result
 
     def _separate(self, args: dict, token) -> dict:

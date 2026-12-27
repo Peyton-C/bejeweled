@@ -773,3 +773,125 @@ def test_json_rejects_non_finite_values_in_cli_and_mcp(tmp_path, monkeypatch, ca
 
     err_text, failed = _mcp_call({"paths": ["a.wav"], "references": ["b.wav"]}, tmp_path, monkeypatch)
     assert failed and "Out of range float values" in err_text
+
+
+# ----------------------------------------------------------- festival post-rip provenance
+
+def test_festival_provenance_mode_and_excerpt_window():
+    assert jobs.festival_provenance_mode(None, {}) == "excerpt"
+    assert jobs.festival_provenance_mode(None, {"festival": {"provenance": "full"}}) == "full"
+    assert jobs.festival_provenance_mode("none", {"festival": {"provenance": "full"}}) == "none"
+    with pytest.raises(ValueError, match="unknown provenance mode"):
+        jobs.festival_provenance_mode("fast", {})
+
+    assert jobs._excerpt_window(200.0, "excerpt") == (20.0, 80.0)
+    assert jobs._excerpt_window(90.0, "excerpt") == (10.0, 80.0)
+    assert jobs._excerpt_window(60.0, "excerpt") == (0.0, None)
+    assert jobs._excerpt_window(200.0, "full") == (None, None)
+
+
+def test_rip_festival_runs_provenance_modes_and_reports(synth_bundle, tmp_path, monkeypatch, capsys):
+    from bejeweled.sources import festival
+
+    track = {"sid": "t1", "title": "Test Song", "artist": "Tester"}
+
+    # Invalid mode fails before calling festival.rip
+    monkeypatch.setattr(festival, "rip", lambda *a, **k: pytest.fail("should not rip"))
+    with pytest.raises(ValueError, match="unknown provenance mode"):
+        jobs.rip_festival(track, str(tmp_path), {}, provenance="bad")
+
+    # Build a synthetic 5-stem Festival rip (Drums, Bass, Lead, Vocals, Other)
+    real_parts = _make_synthetic_stems(10.0, seed=11)
+    _, sep_parts = _oracle_separate(real_parts)
+
+    def fake_rip(tr, work, **kwargs):
+        os.makedirs(work, exist_ok=True)
+        # Split "Other" into Lead + Other to mirror Festival's 5-stem layout
+        stems = [
+            Stem("Drums", _write_wav(os.path.join(work, "Drums.wav"), sep_parts[0])),
+            Stem("Bass", _write_wav(os.path.join(work, "Bass.wav"), sep_parts[1])),
+            Stem("Lead", _write_wav(os.path.join(work, "Lead.wav"), 0.5 * sep_parts[2])),
+            Stem("Vocals", _write_wav(os.path.join(work, "Vocals.wav"), sep_parts[3])),
+            Stem("Other", _write_wav(os.path.join(work, "Other.wav"), 0.5 * sep_parts[2])),
+        ]
+        return StemSet(title=f"{tr['title']} (FN)", stems=stems, artist=tr["artist"])
+
+    monkeypatch.setattr(festival, "rip", fake_rip)
+
+    # Default excerpt mode on ni-stem output
+    out_ni = tmp_path / "ni"
+    out_ni.mkdir()
+    written = jobs.rip_festival(track, str(out_ni), {"output": {"codec": "alac"}}, fmt="ni-stem")
+    prov = written.stem_set.extra.get("provenance")
+    assert prov is not None and provenance.check(prov)["verdict"] == "likely_separated"
+    assert written.stem_set.extra["provenance_mode"] == "excerpt"
+
+    # CLI _report prints a concise provenance line without noisy synthesized_stream0_mix
+    cli._report(written)
+    out = capsys.readouterr().out
+    assert "provenance: likely_separated (full_stem_separation)" in out
+    assert "synthesized_stream0_mix" not in out
+
+    # provenance="none" skips detection completely
+    out_none = tmp_path / "none"
+    out_none.mkdir()
+    monkeypatch.setattr(jobs, "check_festival_provenance",
+                        lambda *a, **k: pytest.fail("should not check provenance"))
+    written_none = jobs.rip_festival(
+        track, str(out_none), {"output": {"codec": "alac"}}, fmt="ni-stem", provenance="none",
+    )
+    assert "provenance" not in written_none.stem_set.extra
+
+
+def test_rip_festival_files_format_maps_lead_to_other(tmp_path, monkeypatch):
+    from bejeweled.sources import festival
+
+    real_parts = _make_synthetic_stems(10.0, seed=13)
+    _, sep_parts = _oracle_separate(real_parts)
+
+    def fake_rip(tr, work, **kwargs):
+        os.makedirs(work, exist_ok=True)
+        stems = [
+            Stem("Drums", _write_wav(os.path.join(work, "Drums.wav"), sep_parts[0])),
+            Stem("Bass", _write_wav(os.path.join(work, "Bass.wav"), sep_parts[1])),
+            Stem("Lead", _write_wav(os.path.join(work, "Lead.wav"), 0.5 * sep_parts[2])),
+            Stem("Vocals", _write_wav(os.path.join(work, "Vocals.wav"), sep_parts[3])),
+            Stem("Other", _write_wav(os.path.join(work, "Other.wav"), 0.5 * sep_parts[2])),
+        ]
+        return StemSet(title=f"{tr['title']} (FN)", stems=stems, artist=tr["artist"])
+
+    monkeypatch.setattr(festival, "rip", fake_rip)
+    written = jobs.rip_festival(
+        {"sid": "t2", "title": "Five Stems", "artist": "Tester"},
+        str(tmp_path), {}, fmt="files", provenance="full",
+    )
+    prov = written.stem_set.extra["provenance"]
+    assert prov["role_mapping"]["Lead"] == "other"
+    assert prov["role_mapping"]["Vocals"] == "vocals"
+    assert prov["measurements"]["two_part"] is not None
+    assert prov["verdict"] == "likely_separated"
+
+
+def test_report_rip_provenance_shows_excerpt_window_and_localized_spans(capsys):
+    cli._report_rip_provenance({
+        "verdict": "likely_real",
+        "reason_codes": ["pairs_independent", "synthesized_stream0_mix"],
+        "reference": {"excerpt_start": 20.0, "excerpt_duration": 80.0},
+        "sections": [],
+    }, scope="excerpt")
+    out = capsys.readouterr().out
+    assert "provenance: likely_real (pairs_independent) [0:20.0-1:40.0]" in out
+
+    cli._report_rip_provenance({
+        "verdict": "inconclusive",
+        "reason_codes": ["localized_shared_phase", "synthesized_stream0_mix"],
+        "reference": {},
+        "sections": [
+            {"start": 0.0, "end": 18.0, "verdict": "inconclusive",
+             "pa": 0.25, "pa_side": 0.12, "pair": "Other / Vocals",
+             "reason_codes": ["localized_shared_phase"]},
+        ],
+    }, scope="full")
+    out2 = capsys.readouterr().out
+    assert "provenance: inconclusive (localized_shared_phase)" in out2
+    assert "0:00.0-0:18.0  Other / Vocals" in out2

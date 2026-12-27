@@ -19,7 +19,7 @@ MCP has no way to send a file to a server, so bejeweled exchanges paths. The ser
 | Tool | What |
 | --- | --- |
 | `search_festival` | Festival tracks whose title or artist has every word of `query`, narrowed by `bpm_min`, `bpm_max` and `key`, a page at a time. Each has an id, title, artist, year, BPM, key and length, its album and genre where Festival gives them, and its `path` if it is already downloaded |
-| `download_festival` | Downloads the track with an `id` from `search_festival` and writes a stem file. `count_in` says whether the count-in was removed or left in |
+| `download_festival` | Downloads the track with an `id` from `search_festival` and writes a stem file. `count_in` says whether the count-in was removed or left in, and `provenance` reports the separation check (`excerpt` by default, or `full` / `none`) |
 | `separate_song` | Separates the audio file at `path` and writes a stem file. Takes `separator` and `layout`, which default as the command line's do |
 | `detect_provenance` | Checks whether a `.stem.mp4`, standalone stem with `references`, loose stem pair or muxed stream pair carries source-separation phase signatures, without modifying input files. Returns the versioned `pcmusic.provenance` report, or `{"results": [...]}` when multiple references are given |
 

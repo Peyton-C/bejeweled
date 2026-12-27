@@ -69,6 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
     f_rip.add_argument("--no-cover", action="store_true", help="skip cover art")
     f_rip.add_argument("--keep-countin", action="store_true",
                        help="keep Festival's metronome count-in")
+    f_rip.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                       help="check ripped stems for source separation: excerpt (80s from "
+                            "0:20), full (whole track) or none (default: provenance under "
+                            "[festival], or excerpt)")
 
     p_sep = sub.add_parser("separate", help="split a mixed song into stems")
     p_sep.add_argument("files", nargs="+",
@@ -304,6 +308,7 @@ def _rip(args) -> int:
         cover=not args.no_cover, trim_countin=not args.keep_countin, fmt=args.format,
         codec=args.codec, palette=args.palette, engine_library=args.engine_library,
         engine_key=args.engine_key, progress=progress, analyze=args.analyze,
+        provenance=args.provenance,
     )
     print()
 
@@ -332,6 +337,9 @@ def _report(written, wrote_track=True) -> None:
     _report_multitrack(written.stem_set)
     if written.stem_set.extra.get("analysis"):
         _report_analysis(written.stem_set.extra["analysis"])
+    if written.stem_set.extra.get("provenance"):
+        _report_rip_provenance(written.stem_set.extra["provenance"],
+                               written.stem_set.extra.get("provenance_mode"))
     if written.engine_stems:
         print(f"wrote {written.engine_stems}")
 
@@ -979,6 +987,25 @@ def _report_provenance_one(doc: dict, *, show_full_ref: bool = False) -> None:
             print("  sections:")
             for sec in flagged:
                 print(f"    {_format_section_row(sec)}")
+
+
+def _report_rip_provenance(doc: dict, scope: str | None = None) -> None:
+    reasons = [r for r in (doc.get("reason_codes") or []) if r != "synthesized_stream0_mix"]
+    if not reasons:
+        reasons = list(doc.get("reason_codes") or [])
+    reason_part = f" ({', '.join(reasons)})" if reasons else ""
+    ref = doc.get("reference") or {}
+    window = ""
+    if scope == "excerpt" and ref.get("excerpt_duration") is not None:
+        start = ref.get("excerpt_start") or 0.0
+        window = f" [{_clock(start)}-{_clock(start + ref['excerpt_duration'])}]"
+    print(f"  provenance: {doc['verdict']}{reason_part}{window}")
+    if doc.get("verdict") == "inconclusive" and doc.get("sections"):
+        for sec in doc["sections"][:4]:
+            print(f"    {_format_section_row(sec)}")
+        if len(doc["sections"]) > 4:
+            print(f"    ... {len(doc['sections']) - 4} more spans, "
+                  "run `bejeweled detect` for details")
 
 
 def _report_provenance(payload: dict) -> None:

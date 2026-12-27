@@ -63,3 +63,14 @@ A few tracks play music on the Other stem underneath their own clicks. Those are
 Trimming stops short of the downbeat when a stem starts before it, some songs open with a pickup a fraction of a beat early and cutting on the downbeat would clip it. Where the pickup reaches further back, the count-in is still playing over it and no one cut keeps the pickup and loses the clicks, so the clicks in front of the downbeat are silenced on the Other stem instead.
 
 Removing the count-in also means the file starts on the downbeat, or just before it, which is usually what you want when Mixxx detects the beatgrid.
+
+## Provenance
+Not every track in Fortnite Festival's catalogue is a true multitrack, some are full separations or backing-only splits. After ripping a track, bejeweled runs separation detection on it and reports the verdict without modifying the file or its title marker.
+
+| `--provenance` | What |
+| --- | --- |
+| `excerpt` | Default, checks an 80-second excerpt from 0:20 (or the whole track if it is shorter) |
+| `full` | Checks the whole track, slower and catches localized passages outside the excerpt |
+| `none` | Skips the check |
+
+Set `provenance` under `[festival]` in the config to change the default, or pass `--provenance` per rip. See [Separation detection](detect.md) for what each verdict means.

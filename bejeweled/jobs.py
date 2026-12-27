@@ -18,6 +18,9 @@ from . import __version__, config
 from .writers import engine_stem, ni_stem
 
 FORMATS = ("ni-stem", "engine", "files")
+PROVENANCE_MODES = ("excerpt", "full", "none")
+FESTIVAL_PROVENANCE_START = 20.0
+FESTIVAL_PROVENANCE_DURATION = 80.0
 
 
 @dataclass
@@ -522,6 +525,89 @@ def detect_provenance(
     return docs[0] if len(docs) == 1 else {"results": docs}
 
 
+def festival_provenance_mode(mode: str | None, cfg: dict | None = None) -> str:
+    """Resolve the post-rip provenance check mode: explicit, config, or 'excerpt'."""
+    raw = (cfg or {}).get("festival", {}).get("provenance", "excerpt") if mode is None else mode
+    if not isinstance(raw, str) or raw not in PROVENANCE_MODES:
+        raise ValueError(
+            f"unknown provenance mode {raw!r}, expected one of {', '.join(PROVENANCE_MODES)}"
+        )
+    return raw
+
+
+def _excerpt_window(duration_seconds: float | None, mode: str) -> tuple[float | None, float | None]:
+    """Return `(start, duration)` for `mode`: 80s from 0:20 for `excerpt` (clamped for
+    short tracks), or `(None, None)` for `full`.
+    """
+    if mode != "excerpt":
+        return None, None
+    if duration_seconds is None or duration_seconds <= 0:
+        return 0.0, FESTIVAL_PROVENANCE_DURATION
+    if duration_seconds <= FESTIVAL_PROVENANCE_DURATION:
+        return 0.0, None
+    start = min(FESTIVAL_PROVENANCE_START, duration_seconds - FESTIVAL_PROVENANCE_DURATION)
+    return start, FESTIVAL_PROVENANCE_DURATION
+
+
+def check_festival_provenance(
+    path: str,
+    mode: str = "excerpt",
+    cfg: dict | None = None,
+    *,
+    stems: list[Stem] | None = None,
+    ffmpeg: str | None = None,
+) -> dict | None:
+    """Run read-only provenance detection on a freshly ripped Festival stem file or
+    unpacked stems folder (`--format files`). Returns None when `mode == 'none'`.
+    """
+    mode = festival_provenance_mode(mode, cfg)
+    if mode == "none":
+        return None
+    from pcmusic import audio, provenance
+
+    from . import ffmpeg as ff
+
+    ffmpeg_bin = ff.find_ffmpeg(ffmpeg)
+
+    if stems is not None:
+        # --format files writes five raw stems (Drums, Bass, Lead, Vocals, Other) with
+        # no .stem.mp4 container. Festival's Lead is lead guitar/synth rather than lead
+        # vocals, so map it to "other" explicitly to keep Vocals as the single vocal slot.
+        durations = []
+        for stem in stems:
+            st = audio.streams(stem.path, ffmpeg=ffmpeg_bin)
+            if st and st[0].get("duration"):
+                durations.append(st[0]["duration"])
+        start, duration = _excerpt_window(min(durations) if durations else None, mode)
+        rate = provenance.RATE
+        s_idx = max(0, int(round((start or 0.0) * rate)))
+        e_idx = None if duration is None else s_idx + max(0, int(round(duration * rate)))
+        arrays = {}
+        roles = {}
+        for stem in stems:
+            arr = audio.read(stem.path, rate=rate, channels=2, ffmpeg=ffmpeg_bin)
+            arrays[stem.name] = arr[s_idx:e_idx]
+            roles[stem.name] = "other" if stem.name == "Lead" else provenance.infer_role(stem.name)
+        abs_path = os.path.abspath(path)
+        ref_info: dict = {"path": abs_path, "name": os.path.basename(abs_path), "kind": "files"}
+        if start is not None or duration is not None:
+            ref_info["excerpt_start"] = round(start or 0.0, 3)
+            ref_info["excerpt_duration"] = round(duration, 3) if duration is not None else None
+        res = provenance.detect_stem_set(arrays, rate, roles=roles, reference_info=ref_info)
+        if start:
+            for sec in res.sections:
+                if sec.get("start") is not None:
+                    sec["start"] = round(sec["start"] + start, 3)
+                if sec.get("end") is not None:
+                    sec["end"] = round(sec["end"] + start, 3)
+        return provenance.check(res.to_dict())
+
+    file_streams = audio.streams(path, ffmpeg=ffmpeg_bin)
+    durations = [s["duration"] for s in file_streams if s.get("duration")]
+    start, duration = _excerpt_window(min(durations) if durations else None, mode)
+    return detect_provenance(path, cfg, start=start, duration=duration, ffmpeg=ffmpeg_bin)
+
+
 def _four_stems(stem_set: StemSet, folder: str) -> StemSet:
     """Refuse a multitrack where a combine needs one stem per slot."""
     if stem_set.extra.get("slots"):
@@ -639,10 +725,11 @@ def rip_festival(track: dict, out_dir: str, cfg: dict, *, keys: str | None = Non
                  trim_countin: bool = True, fmt: str | None = None, codec: str | None = None,
                  palette: str | None = None, engine_library: str | None = None,
                  engine_key: str | None = None, progress=None,
-                 analyze: bool | None = None) -> Written:
+                 analyze: bool | None = None, provenance: str | None = None) -> Written:
     from .sources import festival
 
     fmt = _format(fmt, cfg)
+    prov_mode = festival_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     out_dir = os.path.abspath(out_dir)
     work = os.path.join(out_dir, f"{safe(track['title'])} - stems")
@@ -658,6 +745,10 @@ def rip_festival(track: dict, out_dir: str, cfg: dict, *, keys: str | None = Non
         stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 
     if fmt == "files":
+        if prov_mode != "none":
+            stem_set.extra["provenance"] = check_festival_provenance(
+                work, prov_mode, cfg, stems=stem_set.stems)
+            stem_set.extra["provenance_mode"] = prov_mode
         return Written(work, stem_set)
 
     out_path = _write_ni(stem_set, out_dir, cfg, festival.NI_MERGE, codec, palette, analyze)
@@ -667,6 +758,9 @@ def rip_festival(track: dict, out_dir: str, cfg: dict, *, keys: str | None = Non
     if stem_set.cover and os.path.exists(stem_set.cover):
         os.remove(stem_set.cover)
     os.rmdir(work)
+    if prov_mode != "none":
+        stem_set.extra["provenance"] = check_festival_provenance(out_path, prov_mode, cfg)
+        stem_set.extra["provenance_mode"] = prov_mode
     return Written(out_path, stem_set, stems)
 
 
