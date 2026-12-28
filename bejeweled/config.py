@@ -109,7 +109,7 @@ on_write = false
 [lyrics]
 # Where OutOfTheWoods saves Apple Music lyrics, for section cues. A song's lyrics are
 # found by its artist and title.
-# folder = "~/Developer/Projects/OutOfTheWoods/captures/Lyrics"
+# folder = "~/Music/Lyrics"
 
 [mixxx]
 # Also write grids and cues into Mixxx's library when analysing, for tracks already

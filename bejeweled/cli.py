@@ -49,7 +49,7 @@ def _add_analyze_flag(parser):
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bejeweled",
-        description="A stem multi-tool for creating Native Instruments stem files.",
+        description="A stem multi-tool for creating, combining, verifying, analysing and styling stems.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

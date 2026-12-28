@@ -87,7 +87,7 @@ The BPM lock goes in Serato's cue tag, `com.serato.dj:markersv2`. bejeweled sets
 
 bejeweled keeps the last eight grids it wrote to a file in a freeform atom named `bejeweled:grids`. That is how it tells a lock Mixxx set when it imported one of them from a lock set by hand.
 
-bejeweled writes the sections and the lyrics they came from into freeform atoms of its own, `bejeweled:sections` and `bejeweled:lyrics`, for software other than Mixxx. Both are compact JSON with a `version`, now 1. They are written whenever lyrics fit the file, with or without `--mixxx`, and a file whose lyrics are missing or refused keeps the ones it had.
+bejeweled writes the sections and, where lyrics were used, the lyrics they came from into freeform atoms of its own, `bejeweled:sections` and `bejeweled:lyrics`, for software other than Mixxx. Both are compact JSON with a `version`, now 1, and are written with or without `--mixxx`. `bejeweled:sections` is also written when sections come from audio analysis, while a file with no sections found keeps the ones it had.
 
 | Atom | Field | Holds |
 | --- | --- | --- |
