@@ -36,6 +36,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 
 import numpy as np
@@ -67,6 +68,7 @@ from pcmusic.stems import Stem, StemSet
 
 from .. import demucs as dm
 from .. import ffmpeg as ff
+from .. import roformer as rf
 from . import separate as sep
 from .separate import DEFAULT_SEPARATOR, SEPARATOR_CODES
 
@@ -656,7 +658,8 @@ def _weights(bounds: list[int], length: int, fade: int) -> list[np.ndarray]:
 
 def extend(stem_set: StemSet, other_path: str, work_dir: str,
            separator: str = DEFAULT_SEPARATOR, model: str | None = None,
-           device: str | None = None, progress=None, ffmpeg: str | None = None) -> StemSet:
+           device: str | None = None, progress=None, ffmpeg: str | None = None,
+           session: rf.Session | None = None) -> StemSet:
     """Lay real stems along another version of the song, with what only that version
     has separated from it.
 
@@ -731,38 +734,48 @@ def extend(stem_set: StemSet, other_path: str, work_dir: str,
     context = int(CONTEXT_SECONDS * rate)
     names = {name.lower(): name for name in real}
     try:
-        for index, (start, end) in enumerate(stretches):
-            low, high = max(0, start - context), min(length, end + context)
-            clip = _encode(ffmpeg, other[low:high], rate,
-                           os.path.join(scratch, f"stretch {index}.wav"))
-            separated = sep.separate(clip, os.path.join(scratch, f"stretch {index}"),
-                                     separator=separator, model=model, device=device,
-                                     progress=staged(index), ffmpeg=ffmpeg)
-            models = separated.source
-            heard: dict[str, np.ndarray] = {}
-            for stem in separated.stems:
-                into = names.get(SEPARATED_INTO.get(stem.name, stem.name).lower()) \
-                    or names.get(stem.name.lower()) or names.get(VOICE_ELSEWHERE.lower())
-                if into is None:
-                    continue
-                audio = place(_decode(ffmpeg, stem.path, rate), 0, high - low)
-                heard[into] = heard[into] + audio if into in heard else audio
+        with ExitStack() as stack:
+            active_session = session
+            if active_session is None and stretches and separator != "demucs":
+                rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
+                owned = rf.try_session(rf_model, ffmpeg=ffmpeg)
+                if owned is not None:
+                    active_session = stack.enter_context(owned)
+            for index, (start, end) in enumerate(stretches):
+                low, high = max(0, start - context), min(length, end + context)
+                clip = _encode(ffmpeg, other[low:high], rate,
+                               os.path.join(scratch, f"stretch {index}.wav"))
+                sep_kwargs = dict(separator=separator, model=model, device=device,
+                                  progress=staged(index), ffmpeg=ffmpeg)
+                if active_session is not None:
+                    sep_kwargs["session"] = active_session
+                separated = sep.separate(clip, os.path.join(scratch, f"stretch {index}"),
+                                         **sep_kwargs)
+                models = separated.source
+                heard: dict[str, np.ndarray] = {}
+                for stem in separated.stems:
+                    into = names.get(SEPARATED_INTO.get(stem.name, stem.name).lower()) \
+                        or names.get(stem.name.lower()) or names.get(VOICE_ELSEWHERE.lower())
+                    if into is None:
+                        continue
+                    audio = place(_decode(ffmpeg, stem.path, rate), 0, high - low)
+                    heard[into] = heard[into] + audio if into in heard else audio
 
-            # The stems either side, inside the context, set each separated stem's level
-            beside = stems_mask[low:high].copy()
-            beside[start - low:end - low] = False
-            mix_power = float(np.sum(placed_mix[low:high][beside].astype(np.float64) ** 2))
-            low_gain, high_gain = (mix_gain * 10 ** (sign * STEM_GAIN_RANGE_DB / 20)
-                                   for sign in (-1, 1))
-            for name, audio in heard.items():
-                want = float(np.sum(placed[name][low:high][beside].astype(np.float64) ** 2))
-                have = float(np.sum(audio[beside].astype(np.float64) ** 2))
-                gain = mix_gain
-                # A stem all but silent beside the stretch has only bleed to match
-                if want > mix_power * ACTIVE_RATIO and have > 0:
-                    gain = float(np.clip(np.sqrt(want / have), low_gain, high_gain))
-                gains_db[name] = 20 * float(np.log10(gain))
-                sources[name][low:high] = audio * np.float32(gain)
+                # The stems either side, inside the context, set each separated stem's level
+                beside = stems_mask[low:high].copy()
+                beside[start - low:end - low] = False
+                mix_power = float(np.sum(placed_mix[low:high][beside].astype(np.float64) ** 2))
+                low_gain, high_gain = (mix_gain * 10 ** (sign * STEM_GAIN_RANGE_DB / 20)
+                                       for sign in (-1, 1))
+                for name, audio in heard.items():
+                    want = float(np.sum(placed[name][low:high][beside].astype(np.float64) ** 2))
+                    have = float(np.sum(audio[beside].astype(np.float64) ** 2))
+                    gain = mix_gain
+                    # A stem all but silent beside the stretch has only bleed to match
+                    if want > mix_power * ACTIVE_RATIO and have > 0:
+                        gain = float(np.clip(np.sqrt(want / have), low_gain, high_gain))
+                    gains_db[name] = 20 * float(np.log10(gain))
+                    sources[name][low:high] = audio * np.float32(gain)
     except BaseException:
         shutil.rmtree(scratch, ignore_errors=True)
         if os.path.isdir(work_dir) and not os.listdir(work_dir):
@@ -889,7 +902,8 @@ def _stereo_info(ffmpeg: str, name: str, path: str) -> dict:
 def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = None,
              acapella: str | None = None, separator: str = DEFAULT_SEPARATOR,
              model: str | None = None, device: str | None = None, progress=None,
-             ffmpeg: str | None = None, on_aligned=None) -> StemSet:
+             ffmpeg: str | None = None, on_aligned=None,
+             session: rf.Session | None = None) -> StemSet:
     """Build a StemSet from any two or all of a song's mix, instrumental and acapella.
 
     With a mix, each part is lined up to it and brought to its level, and the mix is
@@ -972,26 +986,35 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
     try:
         sums: dict[str, np.ndarray] = {}
         models = None
-        for index, (name, part) in enumerate(queue.items()):
-            path = _encode(ffmpeg, part, rate, os.path.join(scratch, f"{name}.wav"))
-            separated = sep.separate(path, os.path.join(scratch, name), separator=separator,
-                                     model=model, device=device, progress=staged(index),
-                                     ffmpeg=ffmpeg)
-            models = separated.source
-            names = separated.names()
-            for stem in separated.stems:
-                heard = place(_decode(ffmpeg, stem.path, rate), 0, length)
-                into = stem.name
-                # An acapella that would not come out of the mix is still the vocal,
-                # and what the separator heard of it in the mix is the same vocal again
-                if into == GRAFT_STEM and name == "mix":
-                    continue
-                # The parts already say where the vocal is, so voice heard anywhere
-                # else is the separator's mistake and stays with the instruments
-                if into == GRAFT_STEM and VOICE_ELSEWHERE in names and not (
-                        name == "remainder" and vocal is None):
-                    into = VOICE_ELSEWHERE
-                sums[into] = sums[into] + heard if into in sums else heard
+        with ExitStack() as stack:
+            active_session = session
+            if active_session is None and queue and separator != "demucs":
+                rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
+                owned = rf.try_session(rf_model, ffmpeg=ffmpeg)
+                if owned is not None:
+                    active_session = stack.enter_context(owned)
+            for index, (name, part) in enumerate(queue.items()):
+                path = _encode(ffmpeg, part, rate, os.path.join(scratch, f"{name}.wav"))
+                sep_kwargs = dict(separator=separator, model=model, device=device,
+                                  progress=staged(index), ffmpeg=ffmpeg)
+                if active_session is not None:
+                    sep_kwargs["session"] = active_session
+                separated = sep.separate(path, os.path.join(scratch, name), **sep_kwargs)
+                models = separated.source
+                names = separated.names()
+                for stem in separated.stems:
+                    heard = place(_decode(ffmpeg, stem.path, rate), 0, length)
+                    into = stem.name
+                    # An acapella that would not come out of the mix is still the vocal,
+                    # and what the separator heard of it in the mix is the same vocal again
+                    if into == GRAFT_STEM and name == "mix":
+                        continue
+                    # The parts already say where the vocal is, so voice heard anywhere
+                    # else is the separator's mistake and stays with the instruments
+                    if into == GRAFT_STEM and VOICE_ELSEWHERE in names and not (
+                            name == "remainder" and vocal is None):
+                        into = VOICE_ELSEWHERE
+                    sums[into] = sums[into] + heard if into in sums else heard
         if vocal is not None:
             sums[GRAFT_STEM] = sums[GRAFT_STEM] + vocal if GRAFT_STEM in sums else vocal
 

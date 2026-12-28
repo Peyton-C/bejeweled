@@ -1260,7 +1260,9 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
     with ExitStack() as stack:
         if session is None and separator != "demucs":
             rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
-            session = stack.enter_context(rf.Session(rf.find_audio_separator(), rf_model))
+            owned = rf.try_session(rf_model)
+            if owned is not None:
+                session = stack.enter_context(owned)
         stem_set, work, is_temp = _separate_stage(
             path, out_dir, cfg, separator=separator, fmt=fmt, layout=layout, model=model,
             device=device, suffix=suffix, no_suffix=no_suffix, progress=progress,
@@ -1386,7 +1388,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
                palette: str | None = None, engine_library: str | None = None,
                engine_key: str | None = None, progress=None,
                analyze: bool | None = None, provenance: str | None = None,
-               on_provenance=None) -> Written:
+               on_provenance=None, session=None) -> Written:
     """Graft the vocal of an explicit mix into real stems of its clean edit.
 
     `stems` is a stem file or a folder of stems, and is never written to. The mix is
@@ -1441,12 +1443,28 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
             if on_provenance is not None:
                 on_provenance(input_prov, prov_mode)
 
-        donor = separate.separate(
-            mix, donor_dir, separator=separator,
-            model=model or sep_cfg.get("model"),
-            device=device or sep_cfg.get("device") or dm.default_device(),
-            progress=progress,
-        )
+        from contextlib import ExitStack
+
+        from . import roformer as rf
+
+        # Graft only uses the vocal stem, so RoFormer and hybrid run the dedicated
+        # vocal model (2x faster and +0.11 dB vocal SDR over BS-Roformer-SW on 8 clips).
+        with ExitStack() as stack:
+            active_session = session
+            if active_session is None and separator != "demucs":
+                owned = rf.try_session(rf.VOCALS_MODEL, ffmpeg=ffmpeg)
+                if owned is not None:
+                    active_session = stack.enter_context(owned)
+            sep_kwargs = dict(
+                separator=separator,
+                model=model or sep_cfg.get("model"),
+                device=device or sep_cfg.get("device") or dm.default_device(),
+                progress=progress,
+                vocals_only=True,
+            )
+            if active_session is not None:
+                sep_kwargs["session"] = active_session
+            donor = separate.separate(mix, donor_dir, **sep_kwargs)
         stem_set = combine.graft(clean, donor.require(combine.GRAFT_STEM).path, work,
                                  ffmpeg=ffmpeg)
         if not stem_set.extra["graft"].windows:
@@ -1509,7 +1527,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
                 palette: str | None = None, engine_library: str | None = None,
                 engine_key: str | None = None, progress=None,
                 analyze: bool | None = None, provenance: str | None = None,
-                on_provenance=None) -> Written:
+                on_provenance=None, session=None) -> Written:
     """Lay real stems along another version of the song, such as an extended mix.
 
     `stems` is a stem file or a folder of stems, and is never written to. Only what
@@ -1565,7 +1583,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
             given, mix, work, separator=separator,
             model=model or sep_cfg.get("model"),
             device=device or sep_cfg.get("device") or dm.default_device(),
-            progress=progress, ffmpeg=ffmpeg,
+            progress=progress, ffmpeg=ffmpeg, session=session,
         )
         report = stem_set.extra["extension"]
         if (len([p for p in report.pieces if p.kind != "silence"]) == 1
@@ -1618,7 +1636,7 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
                   palette: str | None = None, engine_library: str | None = None,
                   engine_key: str | None = None, progress=None,
                   analyze: bool | None = None, provenance: str | None = None,
-                  on_provenance=None) -> Written:
+                  on_provenance=None, session=None) -> Written:
     """Build stems from any two or all of a song's mix, instrumental and acapella.
 
     None of the three is written to. The mix, where there is one, is the mixdown.
@@ -1650,6 +1668,7 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
         device=device or sep_cfg.get("device") or dm.default_device(),
         progress=progress,
         on_aligned=_check_aligned if prov_mode != "none" else None,
+        session=session,
     )
 
     if input_prov is not None:

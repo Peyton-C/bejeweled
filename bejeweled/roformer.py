@@ -334,6 +334,20 @@ class Session:
         return resp["stems"]
 
 
+def try_session(model: str = STEMS_MODEL, explicit: str | None = None,
+                ffmpeg: str | None = None) -> Session | None:
+    """Return a warm Session when audio-separator is installed, else None.
+
+    The worker starts lazily on the first `separate()` call, so callers that end up
+    skipping separation (or tests that monkeypatch `separate.separate`) pay nothing.
+    """
+    try:
+        exe = find_audio_separator(explicit)
+    except AudioSeparatorError:
+        return None
+    return Session(exe, model, ffmpeg=ffmpeg)
+
+
 def _peak(ffmpeg: str, path: str) -> float:
     """The file's sample peak, linear, or 0 for silence."""
     out = ff.run([ffmpeg, "-v", "info", "-nostats", "-i", path,

@@ -520,3 +520,16 @@ def test_near_stereo_atmos_collapses_to_one_group(ffmpeg, fake_demucs, tmp_path)
     assert len(wav_args) == 1
 
 
+def test_vocals_only_uses_dedicated_vocal_model(ffmpeg, fake_audio_separator, tmp_path):
+    """Grafting only needs vocals, so roformer runs the faster vocal model."""
+    exe, log = fake_audio_separator
+    song = _render(ffmpeg, tmp_path / "song.wav", 2, "stereo")
+    stem_set = sep.separate(song, str(tmp_path / "work"), ffmpeg=ffmpeg,
+                            audio_separator=exe, vocals_only=True)
+
+    assert stem_set.names() == ["Instrumental", "Vocals"]
+    assert stem_set.source == "vocals_mel_band_roformer"
+    assert f"-m {rf.VOCALS_MODEL}" in log.read_text()
+
+
+

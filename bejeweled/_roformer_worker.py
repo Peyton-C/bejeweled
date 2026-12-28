@@ -10,7 +10,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import sys
 import traceback
 
@@ -33,36 +32,48 @@ def _send(proto, payload: dict) -> None:
 _SILENCE_PEAK = 1e-4
 
 
-def _install_silence_skip(separator, active_gain: list[float]) -> None:
-    """Wrap RoFormer chunk inference to return zeros for silent chunks."""
+def _install_hooks(separator, state: dict, sample_rate: int) -> None:
+    """Install silent-chunk skipping and single-write output rescaling on RoFormer."""
+    import numpy as np
+    import soundfile as sf
     import torch
 
     model_inst = getattr(separator, "model_instance", None)
     if model_inst is None or not getattr(model_inst, "is_roformer", False):
         return
+
     orig_run = getattr(model_inst, "_run_roformer_model", None)
-    if orig_run is None:
-        return
-    num_stems = len(model_inst.model_data_cfgdict.training.instruments)
+    if orig_run is not None:
+        num_stems = len(model_inst.model_data_cfgdict.training.instruments)
 
-    def _run_skip_silence(part):
-        if float(part.abs().max()) < _SILENCE_PEAK * active_gain[0]:
-            return torch.zeros((num_stems, *part.shape), dtype=part.dtype, device=part.device)
-        return orig_run(part)
+        def _run_skip_silence(part):
+            if float(part.abs().max()) < _SILENCE_PEAK * state["gain"]:
+                return torch.zeros((num_stems, *part.shape), dtype=part.dtype, device=part.device)
+            return orig_run(part)
 
-    model_inst._run_roformer_model = _run_skip_silence
+        model_inst._run_roformer_model = _run_skip_silence
+
+    # Write each rescaled float32 stem directly to out_dir instead of writing raw WAVs
+    # and reading all six back from disk just to multiply by 1 / gain.
+    def _direct_final_process(stem_path, source, stem_name):
+        stem = stem_name.lower()
+        out = os.path.join(state["out_dir"], f"{state['base']}.{stem}.wav")
+        arr = np.ascontiguousarray(source, dtype=np.float32) * np.float32(1.0 / state["gain"])
+        sf.write(out, arr, sample_rate, subtype="FLOAT")
+        state["stems"][stem] = out
+        return {stem_name: source}
+
+    model_inst.final_process = _direct_final_process
 
 
 def _separate_job(separator, inputs: list[str], out_dir: str, headroom_peak: float,
-                  active_gain: list[float]) -> dict:
+                  state: dict) -> dict:
     import numpy as np
     import soundfile as sf
 
     os.makedirs(out_dir, exist_ok=True)
     scaled_dir = os.path.join(out_dir, "in")
-    raw_dir = os.path.join(out_dir, "raw")
     os.makedirs(scaled_dir, exist_ok=True)
-    os.makedirs(raw_dir, exist_ok=True)
 
     gains = {}
     scaled = []
@@ -75,32 +86,20 @@ def _separate_job(separator, inputs: list[str], out_dir: str, headroom_peak: flo
         gains[path] = gain
         scaled.append(dst)
 
-    separator.output_dir = raw_dir
-    if getattr(separator, "model_instance", None) is not None:
-        separator.model_instance.output_dir = raw_dir
-    for path, dst in zip(inputs, scaled):
-        active_gain[0] = gains[path]
-        separator.separate([dst])
-
-    raw_files = sorted(os.listdir(raw_dir)) if os.path.isdir(raw_dir) else []
     found = {}
-    for path in inputs:
+    for path, dst in zip(inputs, scaled):
         base = os.path.splitext(os.path.basename(path))[0]
-        pattern = re.compile(re.escape(base) + r"_\((\w+)\)_.*\.wav$")
-        stems = {}
-        inv_gain = np.float32(1.0 / gains[path])
-        for name in raw_files:
-            match = pattern.match(name)
-            if not match:
-                continue
-            stem = match.group(1).lower()
-            out = os.path.join(out_dir, f"{base}.{stem}.wav")
-            audio, sr = sf.read(os.path.join(raw_dir, name), dtype="float32", always_2d=True)
-            sf.write(out, audio * inv_gain, sr, subtype="FLOAT")
-            stems[stem] = out
-        if not stems:
+        state["out_dir"] = out_dir
+        state["base"] = base
+        state["gain"] = gains[path]
+        state["stems"] = {}
+        separator.output_dir = out_dir
+        if getattr(separator, "model_instance", None) is not None:
+            separator.model_instance.output_dir = out_dir
+        separator.separate([dst])
+        if not state["stems"]:
             raise RuntimeError(f"audio-separator wrote no stems for {path}")
-        found[path] = stems
+        found[path] = dict(sorted(state["stems"].items()))
     return found
 
 
@@ -114,8 +113,17 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
+        import torch
         from audio_separator.separator import Separator
 
+        # Native fp16 matches autocast SDR to 0.00 dB on BS-Roformer-SW (median null
+        # -60.5 dB) while cutting load, compile warmup and warm inference time on ROCm.
+        # audio-separator only supports native fp16 on CUDA/ROCm and MPS, so CPU stays
+        # on autocast.
+        use_native_fp16 = bool(
+            torch.cuda.is_available()
+            or (hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+        )
         separator = Separator(
             log_level=logging.WARNING,
             model_file_dir=args.model_dir,
@@ -124,12 +132,13 @@ def main(argv: list[str] | None = None) -> int:
             normalization_threshold=1.0,
             sample_rate=args.sample_rate,
             use_soundfile=True,
-            use_autocast=True,
+            use_autocast=not use_native_fp16,
+            use_native_fp16=use_native_fp16,
             use_torch_compile=True,
         )
         separator.load_model(model_filename=args.model)
-        active_gain = [1.0]
-        _install_silence_skip(separator, active_gain)
+        state: dict = {"out_dir": args.model_dir, "base": "", "gain": 1.0, "stems": {}}
+        _install_hooks(separator, state, args.sample_rate)
     except BaseException as exc:
         _send(proto, {"ready": False, "error": f"{exc}\n{traceback.format_exc()}"})
         return 1
@@ -153,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             stems = _separate_job(separator, req["inputs"], req["out_dir"],
-                                  args.headroom_peak, active_gain)
+                                  args.headroom_peak, state)
             _send(proto, {"ok": True, "stems": stems})
         except BaseException as exc:
             _send(proto, {"ok": False, "error": str(exc)})

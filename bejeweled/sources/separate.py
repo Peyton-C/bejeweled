@@ -260,7 +260,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
              separator: str = DEFAULT_SEPARATOR, model: str | None = None,
              device: str | None = None, progress=None, ffmpeg: str | None = None,
              demucs: str | None = None, audio_separator: str | None = None,
-             session: rf.Session | None = None) -> StemSet:
+             session: rf.Session | None = None, vocals_only: bool = False) -> StemSet:
     """Separate one mixed file into a StemSet, with the stems written to `work_dir`.
 
     `model` is the demucs model, used by demucs and by the second half of the hybrid,
@@ -276,7 +276,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     path = os.path.abspath(path)
     ffmpeg = ff.find_ffmpeg(ffmpeg)
     # Both found before any audio is folded, so a missing tool fails at once
-    if separator != "roformer":
+    if separator == "demucs" or (separator == "hybrid" and not vocals_only):
         demucs = dm.find_demucs(demucs)
         model = model or DEFAULT_MODELS[separator]
     if separator != "demucs" and session is None:
@@ -304,7 +304,8 @@ def separate(path: str, work_dir: str, layout: str | None = None,
 
         separated = _run_separator(separator, list(submixes.values()),
                                    os.path.join(scratch, "sep"), model, device, progress,
-                                   ffmpeg, demucs, audio_separator, session=session)
+                                   ffmpeg, demucs, audio_separator, session=session,
+                                   vocals_only=vocals_only)
 
         active_groups = list(submixes)
         stem_names = list(separated[submixes[active_groups[0]]])
@@ -343,9 +344,10 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     shutil.rmtree(scratch, ignore_errors=True)
 
     if separator == "roformer":
-        source = _model_name(rf.STEMS_MODEL)
+        source = _model_name(rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL)
     elif separator == "hybrid":
-        source = f"{_model_name(rf.VOCALS_MODEL)} vocals, demucs {model}"
+        source = (_model_name(rf.VOCALS_MODEL) if vocals_only
+                  else f"{_model_name(rf.VOCALS_MODEL)} vocals, demucs {model}")
     else:
         source = f"demucs {model}"
     if len(LAYOUTS[layout]) > 2:
@@ -473,15 +475,23 @@ def _prune_submixes(ffmpeg: str, submixes: dict[str, str], mix_dir: str) -> dict
 
 
 def _run_separator(separator, inputs, out_dir, model, device, progress,
-                   ffmpeg, demucs, audio_separator, session: rf.Session | None = None
-                   ) -> dict[str, dict[str, list[str]]]:
+                   ffmpeg, demucs, audio_separator, session: rf.Session | None = None,
+                   vocals_only: bool = False) -> dict[str, dict[str, list[str]]]:
     """{input: {stem name: [paths that sum to that stem]}} from one separator."""
     if separator == "roformer":
+        rf_model = rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL
         found = (session.separate(inputs, out_dir, progress) if session is not None
-                 else rf.separate(audio_separator, inputs, out_dir, rf.STEMS_MODEL, ffmpeg, progress))
+                 else rf.separate(audio_separator, inputs, out_dir, rf_model, ffmpeg, progress))
         return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
     if separator == "demucs":
         found = dm.separate(demucs, inputs, out_dir, model, device, progress)
+        return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
+
+    if vocals_only:
+        # Hybrid's vocal pass is already the dedicated RoFormer vocal model
+        found = (session.separate(inputs, out_dir, progress) if session is not None
+                 else rf.separate(audio_separator, inputs, out_dir, rf.VOCALS_MODEL,
+                                  ffmpeg, progress))
         return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
 
     # The hybrid is two passes over every group, each reported as half the job

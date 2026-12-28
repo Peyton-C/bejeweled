@@ -267,6 +267,24 @@ def test_nothing_is_written_when_nothing_differs(stem_files, monkeypatch, tmp_pa
     assert not out.exists() or os.listdir(out) == []
 
 
+def test_graft_job_asks_for_vocals_only(stem_files, monkeypatch, tmp_path):
+    from bejeweled.sources import separate
+
+    seen = []
+
+    def fake(path, work_dir, **kwargs):
+        seen.append(kwargs)
+        os.makedirs(work_dir, exist_ok=True)
+        vocals = os.path.join(work_dir, "Vocals.wav")
+        with open(stem_files["donor"], "rb") as src, open(vocals, "wb") as dst:
+            dst.write(src.read())
+        return StemSet(title="mix", stems=[Stem("Vocals", vocals)], source="vocals_mel_band_roformer")
+
+    monkeypatch.setattr(separate, "separate", fake)
+    jobs.graft_file(stem_files["folder"], stem_files["donor"], str(tmp_path / "out"), {})
+    assert len(seen) == 1 and seen[0].get("vocals_only") is True
+
+
 # ------------------------------------------------------------------------ assemble
 
 PART_GAIN = 1.25
