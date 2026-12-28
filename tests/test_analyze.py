@@ -204,7 +204,7 @@ def test_analyze_reports_drift_and_instrumental_source(capsys):
 def test_analyze_falls_back_to_audio_sections_when_lyrics_missing(song, monkeypatch):
     from pcmusic.sections import Section
 
-    from bejeweled import structure
+    from pcmusic import structure
 
     found = _fit(Grid(120, 0.5))
     monkeypatch.setattr(tracking, "analyze", lambda *a, **k: found)
@@ -221,7 +221,7 @@ def test_analyze_falls_back_to_audio_sections_when_lyrics_missing(song, monkeypa
 
 
 def test_analyze_no_audio_sections_skips_fallback(song, monkeypatch):
-    from bejeweled import structure
+    from pcmusic import structure
 
     found = _fit(Grid(120, 0.5))
     monkeypatch.setattr(tracking, "analyze", lambda *a, **k: found)

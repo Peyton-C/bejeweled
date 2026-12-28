@@ -845,7 +845,7 @@ wheels = [
 [[package]]
 name = "pcmusic"
 version = "0.1.0"
-source = { git = "https://github.com/Peyton-C/pcmusic_libs.git#d21b50e7a52a46eaaa47be3c063a6498794a078e" }
+source = { git = "https://github.com/Peyton-C/pcmusic_libs.git#6bfb3b5b27613941561cfa91541dc2dde1051f11" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },

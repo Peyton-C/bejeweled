@@ -223,7 +223,7 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
                      or (audio_sections is None and result.sections_source is None
                          and not (lyrics and result.lyrics_error)))
         if use_audio:
-            from . import structure
+            from pcmusic import structure
 
             model_name = structure_model or cfg.get("analyze", {}).get(
                 "structure_model", structure.DEFAULT_MODEL)
