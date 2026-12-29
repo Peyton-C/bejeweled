@@ -21,7 +21,7 @@ from Crypto.Cipher import AES
 
 from .. import countin
 from .. import ffmpeg as ff
-from ..stems import Stem, StemSet
+from pcmusic.stems import Stem, StemSet
 
 CATALOG_URL = (
     "https://fortnitecontent-website-prod07.ol.epicgames.com"

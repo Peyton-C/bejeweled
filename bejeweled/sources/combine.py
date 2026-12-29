@@ -36,14 +36,39 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 
 import numpy as np
+from pcmusic import audio as pcm_audio
+from pcmusic.align import (
+    BAND_EDGES,
+    BANDS,
+    CHUNK_CONFIDENCE,
+    CHUNK_SECONDS,
+    CLUSTER_SECONDS,
+    DECIMATE,
+    EXTEND_CHUNK_SECONDS,
+    FFT_SAMPLES,
+    HOP_SAMPLES,
+    MIN_CHUNKS,
+    OFFSET_SUPPORT,
+    REFINE_SAMPLES,
+    STEP_AGREEMENT,
+    STEP_TOLERANCE,
+    band_power,
+    candidate_offsets,
+    find_offset,
+    fit_gain,
+    fit_levels,
+    place,
+)
+from pcmusic.markers import mark_title
+from pcmusic.stems import Stem, StemSet
 
 from .. import demucs as dm
 from .. import ffmpeg as ff
-from ..stems import Stem, StemSet
+from .. import roformer as rf
 from . import separate as sep
 from .separate import DEFAULT_SEPARATOR, SEPARATOR_CODES
 
@@ -56,29 +81,6 @@ MARK_TITLES_BY_DEFAULT = True
 
 # What a clean edit most often changes, and the only stem grafted unless asked
 GRAFT_STEM = "Vocals"
-
-# The coarse search runs on audio averaged down by this much, which finds the offset
-# to within a few samples in a fraction of a second, and the chunks below finish it
-DECIMATE = 8
-CHUNK_SECONDS = 10.0
-REFINE_SAMPLES = 64
-
-# A chunk only votes on the offset when the two stems correlate this well in it. On
-# Work Bitch the chunks over 0.3 all landed within 5 samples of each other, while those
-# under it, mostly hooks where the words differ, strayed by up to 470.
-CHUNK_CONFIDENCE = 0.3
-MIN_CHUNKS = 3
-
-# Chunks further than this from the common offset mean the two versions are different
-# edits or run at different speeds, and one offset cannot line them up
-STEP_TOLERANCE = 0.002
-STEP_AGREEMENT = 0.8
-
-# Spectra are compared in bands across the range a voice occupies
-FFT_SAMPLES = 4096
-HOP_SAMPLES = 1024
-BAND_EDGES = (100.0, 12000.0)
-BANDS = 24
 
 # A frame is compared only where either stem is within 30 dB of the clean stem's
 # loudest, so two noise floors are not measured against each other
@@ -110,21 +112,10 @@ POST_SECONDS = 0.12
 # combs
 FADE_SECONDS = 0.015
 
-# An extension finds every offset the two versions line up at from chunks of the
-# other version this long, each searched for across the whole of the stems. One
-# offset needs this many chunks behind it, since a chorus heard again elsewhere in
-# the song wins the odd chunk on its own.
-EXTEND_CHUNK_SECONDS = 5.0
-OFFSET_SUPPORT = 2
-# Chunks that land within this of each other are one offset, found to the sample
-# after. HOT TO GO's chunks strayed by up to 30 ms either way of the true offset,
-# from beats that line up a little either side of it too.
-CLUSTER_SECONDS = 0.05
-
-# Then every half second of the other version is scored against every offset, and
-# the path through them chosen that matches best with fewest changes. A stretch that
-# matches at no offset scores what no offset beats there, and a change costs as much
-# as this many blocks matching at that score would earn.
+# Every half second of the other version is scored against every offset, and the path
+# through them chosen that matches best with fewest changes. A stretch that matches at
+# no offset scores what no offset beats there, and a change costs as much as this many
+# blocks matching at that score would earn.
 BLOCK_SECONDS = 0.5
 NO_MATCH_SCORE = 0.2
 CHANGE_COST = 1.5
@@ -209,9 +200,6 @@ _PART_RE = re.compile(
     r"\s*(?:[(\[]\s*(?:instrumental|a\s?c{1,2}app?ella)(?:\s+version)?\s*[)\]]"
     r"|-\s*(?:instrumental|a\s?c{1,2}app?ella)(?:\s+version)?)\s*$", re.IGNORECASE)
 
-# A marker already on the end of a title, such as (FN) or (RF AT)
-_MARKER_RE = re.compile(r"\s*\(([A-Z][A-Z +]*)\)$")
-
 
 @dataclass
 class Window:
@@ -244,145 +232,32 @@ def title_marker(separator: str = DEFAULT_SEPARATOR) -> str:
 TITLE_MARKER = title_marker()
 
 
-def mark_title(title: str, marker: str | None, carry_from: str | None = None) -> str:
-    """Add a graft's marker to a title, joining the marker the stems already had.
-
-    Festival's Work Work (FN) becomes Work Work (FN +RF) rather than gaining a second
-    pair of brackets. `carry_from` is the stems' own title when `title` was given
-    apart from it, so the stems' marker still follows the new name.
-    """
-    carried = _MARKER_RE.search(carry_from if carry_from is not None else title)
-    if carry_from is None and carried:
-        title = title[:carried.start()]
-    inner = carried.group(1).split() if carried else []
-    if marker:
-        wrapped = re.fullmatch(r"\((.*)\)", marker)
-        if not wrapped:
-            # A suffix of the user's own is appended as it is
-            kept = f" ({' '.join(inner)})" if inner else ""
-            return f"{title}{kept} {marker}"
-        # Letters the stems already carry are not repeated: HOT TO GO's demo (FN +RF)
-        # extended again by roformer is still FN stems with roformer added
-        inner += [part for part in wrapped.group(1).split() if part not in inner]
-    return f"{title} ({' '.join(inner)})" if inner else title
-
-
 # ---------------------------------------------------------------------------- audio
 
-def _decode(ffmpeg: str, path: str, rate: int, stream: str = "0:a:0") -> np.ndarray:
+def _decode(ffmpeg: str, path: str, rate: int) -> np.ndarray:
     """One audio stream as stereo float32, resampled to `rate`."""
-    result = subprocess.run(
-        [ffmpeg, "-v", "error", "-i", path, "-map", stream, "-ac", "2", "-ar", str(rate),
-         "-f", "f32le", "-"], capture_output=True)
-    if result.returncode != 0:
-        lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise ff.FFmpegError("\n".join(lines[-12:]) or f"exit {result.returncode}")
-    return np.frombuffer(result.stdout, dtype="<f4").reshape(-1, 2)
+    return pcm_audio.read(path, rate=rate, channels=2, ffmpeg=ffmpeg)
 
 
 def _encode(ffmpeg: str, audio: np.ndarray, rate: int, out_path: str) -> str:
     # Float, as the stems it replaces are, so nothing clips where the graft is louder
-    result = subprocess.run(
-        [ffmpeg, "-v", "error", "-y", "-f", "f32le", "-ar", str(rate), "-ac", "2", "-i", "-",
-         "-c:a", "pcm_f32le", out_path],
-        input=np.ascontiguousarray(audio, dtype="<f4").tobytes(), capture_output=True)
-    if result.returncode != 0:
-        lines = result.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise ff.FFmpegError("\n".join(lines[-12:]) or f"exit {result.returncode}")
-    return out_path
+    return pcm_audio.write(out_path, audio, rate, codec="pcm_f32le", ffmpeg=ffmpeg)
 
 
 def _sample_rate(ffmpeg: str, path: str) -> int:
-    for stream in ff.probe(ffmpeg, path).get("streams", []):
-        if stream.get("codec_type") == "audio":
-            return int(stream["sample_rate"])
-    raise ValueError(f"no audio stream in {path}")
-
-
-# ------------------------------------------------------------------------ alignment
-
-def find_offset(clean: np.ndarray, donor: np.ndarray, rate: int) -> int:
-    """How many samples the donor runs ahead: clean[t] lines up with donor[t + offset].
-
-    One offset has to hold for the whole song. Chunks that disagree mean a different
-    edit or a different speed, which is refused rather than grafted out of step.
-    """
-    a, b = clean.mean(axis=1), donor.mean(axis=1)
-
-    def averaged(x):
-        usable = len(x) - len(x) % DECIMATE
-        return x[:usable].reshape(-1, DECIMATE).mean(axis=1)
-
-    low_a, low_b = averaged(a), averaged(b)
-    size = 1 << (len(low_a) + len(low_b)).bit_length()
-    found = np.fft.irfft(np.conj(np.fft.rfft(low_a, size)) * np.fft.rfft(low_b, size), size)
-    lag = int(np.argmax(found))
-    coarse = (lag if lag < size // 2 else lag - size) * DECIMATE
-
-    chunk, reach = int(CHUNK_SECONDS * rate), REFINE_SAMPLES
-    # Padded so the first and last chunks of two versions that start together still
-    # have room to be searched either side
-    b = np.pad(b, reach)
-    lags = []
-    for start in range(0, len(a) - chunk + 1, chunk):
-        first = start + coarse
-        if first < 0 or first + chunk + 2 * reach > len(b):
-            continue
-        x, y = a[start:start + chunk], b[first:first + chunk + 2 * reach]
-        scores = np.correlate(y, x, mode="valid")
-        best = int(np.argmax(scores))
-        scale = np.linalg.norm(x) * np.linalg.norm(y[best:best + chunk])
-        if scale and scores[best] / scale >= CHUNK_CONFIDENCE:
-            lags.append(coarse - reach + best)
-
-    if len(lags) < MIN_CHUNKS:
-        raise ValueError("the two versions do not line up, they may not be the same "
-                         "recording")
-    offset = int(np.median(lags))
-    in_step = sum(abs(lag - offset) <= STEP_TOLERANCE * rate for lag in lags)
-    if in_step < STEP_AGREEMENT * len(lags):
-        raise ValueError("the two versions drift apart, they are different edits or run "
-                         "at different speeds")
-    return offset
-
-
-def _shifted(donor: np.ndarray, offset: int, length: int) -> np.ndarray:
-    """The donor on the stems' timeline, silent wherever it has nothing."""
-    out = np.zeros((length, 2), dtype=np.float32)
-    source, target = max(offset, 0), max(-offset, 0)
-    count = min(length - target, len(donor) - source)
-    if count > 0:
-        out[target:target + count] = donor[source:source + count]
-    return out
+    found = pcm_audio.streams(path, ffmpeg=ffmpeg)
+    if not found:
+        raise ValueError(f"no audio stream in {path}")
+    return found[0]["rate"]
 
 
 # ------------------------------------------------------------------------ comparing
-
-def _band_power(audio: np.ndarray, rate: int, edges=None) -> np.ndarray:
-    """Power per band per frame, bands by frames. The bands are the ones spectra are
-    compared in unless `edges` gives others."""
-    mono = np.pad(audio.mean(axis=1), FFT_SAMPLES // 2)
-    frames = np.lib.stride_tricks.sliding_window_view(mono, FFT_SAMPLES)[::HOP_SAMPLES]
-    window = np.hanning(FFT_SAMPLES).astype(np.float32)
-    freqs = np.fft.rfftfreq(FFT_SAMPLES, 1 / rate)
-    if edges is None:
-        edges = np.geomspace(*BAND_EDGES, BANDS + 1)
-    member = np.stack([(freqs >= low) & (freqs < high)
-                       for low, high in zip(edges[:-1], edges[1:])]).astype(np.float32)
-
-    out = np.empty((len(member), len(frames)), dtype=np.float32)
-    # A few hundred frames at a time, the whole spectrogram at once is gigabytes
-    for start in range(0, len(frames), 256):
-        spectrum = np.fft.rfft(frames[start:start + 256] * window, axis=1) / window.sum()
-        out[:, start:start + 256] = member @ (np.abs(spectrum) ** 2).T
-    return out
-
 
 def _compare(clean: np.ndarray, donor: np.ndarray, rate: int
              ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """How far apart an aligned donor sounds from the clean audio, frame by frame, in
     dB, with each one's level per frame and the gain that matches the donor's level."""
-    a, b = _band_power(clean, rate), _band_power(donor, rate)
+    a, b = band_power(clean, rate), band_power(donor, rate)
     level_a, level_b = a.sum(axis=0), b.sum(axis=0)
     floor = level_a.max() * ACTIVE_RATIO
     both = (level_a > floor) & (level_b > floor)
@@ -474,7 +349,7 @@ def graft(stem_set: StemSet, donor_path: str, work_dir: str, stem: str = GRAFT_S
     donor = _decode(ffmpeg, donor_path, rate)
 
     offset = find_offset(clean, donor, rate)
-    donor = _shifted(donor, offset, len(clean))
+    donor = place(donor, offset, len(clean))
     windows, only_clean, gain = find_windows(clean, donor, rate)
     grafted = splice(clean, donor * gain, windows, rate)
 
@@ -522,70 +397,6 @@ class Extension:
         return sum(p.end - p.start for p in self.pieces if p.kind == "separated")
 
 
-def _mono_shifted(audio: np.ndarray, offset: int, length: int) -> np.ndarray:
-    out = np.zeros(length, dtype=np.float32)
-    source, target = max(offset, 0), max(-offset, 0)
-    count = min(length - target, len(audio) - source)
-    if count > 0:
-        out[target:target + count] = audio[source:source + count]
-    return out
-
-
-def candidate_offsets(stems: np.ndarray, other: np.ndarray, rate: int) -> list[int]:
-    """Every offset the other version lines up with the stems at, to the sample:
-    other[t] is stems[t - offset] wherever that offset holds."""
-    def averaged(x):
-        usable = len(x) - len(x) % DECIMATE
-        return x[:usable].reshape(-1, DECIMATE).mean(axis=1)
-
-    a, b = stems.mean(axis=1), other.mean(axis=1)
-    low_a, low_b = averaged(a), averaged(b)
-    chunk = int(EXTEND_CHUNK_SECONDS * rate / DECIMATE)
-    if len(low_a) < chunk or len(low_b) < chunk:
-        return []
-    size = 1 << (len(low_a) + chunk).bit_length()
-    spectrum = np.fft.rfft(low_a, size)
-    # The stems' level under every chunk-long window, to score each lag on its own
-    energy = np.concatenate([[0.0], np.cumsum(low_a.astype(np.float64) ** 2)])
-    window_norm = np.sqrt(np.maximum(energy[chunk:] - energy[:-chunk], 0))
-
-    found = []  # (offset, donor chunk start), at the full rate
-    for start in range(0, len(low_b) - chunk + 1, chunk // 2):
-        x = low_b[start:start + chunk]
-        norm = np.linalg.norm(x)
-        if not norm:
-            continue
-        scores = np.fft.irfft(np.conj(np.fft.rfft(x, size)) * spectrum, size)
-        scores = scores[:len(window_norm)] / (window_norm * norm + 1e-12)
-        best = int(np.argmax(scores))
-        if scores[best] >= CHUNK_CONFIDENCE:
-            found.append(((start - best) * DECIMATE, start * DECIMATE))
-
-    found.sort()
-    clusters, tolerance = [], CLUSTER_SECONDS * rate
-    for offset, start in found:
-        if clusters and offset - clusters[-1][-1][0] <= tolerance:
-            clusters[-1].append((offset, start))
-        else:
-            clusters.append([(offset, start)])
-
-    offsets, reach, full = [], int(tolerance) + DECIMATE, chunk * DECIMATE
-    for cluster in clusters:
-        if len(cluster) < OFFSET_SUPPORT:
-            continue
-        middle = int(np.median([offset for offset, _ in cluster]))
-        total = np.zeros(2 * reach + 1)
-        for _, start in cluster:
-            x = b[start:start + full]
-            y = _mono_shifted(a, start - middle - reach, len(x) + 2 * reach)
-            n = len(x) + len(y)
-            total += np.fft.irfft(np.conj(np.fft.rfft(x, n)) * np.fft.rfft(y, n), n)[:2 * reach + 1]
-        offset = middle + reach - int(np.argmax(total))
-        if not any(abs(offset - o) <= DECIMATE for o in offsets):
-            offsets.append(offset)
-    return offsets
-
-
 def _block_scores(stems: np.ndarray, other: np.ndarray, offsets: list[int], rate: int
                   ) -> tuple[np.ndarray, np.ndarray]:
     """How well each block of the other version matches the stems at each offset, as
@@ -601,7 +412,7 @@ def _block_scores(stems: np.ndarray, other: np.ndarray, offsets: list[int], rate
     a = stems.mean(axis=1)
     scores = np.zeros((len(offsets), count))
     for row, offset in enumerate(offsets):
-        x = _mono_shifted(a, -offset, count * block).reshape(count, block)
+        x = place(a, -offset, count * block).reshape(count, block)
         dot = (x * b).sum(axis=1, dtype=np.float64)
         norm = np.sqrt((x.astype(np.float64) ** 2).sum(axis=1) * power)
         scores[row] = np.where(norm > 0, dot / (norm + 1e-12), 0.0)
@@ -649,7 +460,7 @@ def _matching(stems: np.ndarray, other: np.ndarray, offset: int, low: int, high:
     """
     if high - low < FFT_SAMPLES:
         return None
-    clean = _shifted(stems, low - offset, high - low)
+    clean = place(stems, low - offset, high - low)
     try:
         apart = _compare(clean, other[low:high], rate)[0]
     except ValueError:
@@ -847,7 +658,8 @@ def _weights(bounds: list[int], length: int, fade: int) -> list[np.ndarray]:
 
 def extend(stem_set: StemSet, other_path: str, work_dir: str,
            separator: str = DEFAULT_SEPARATOR, model: str | None = None,
-           device: str | None = None, progress=None, ffmpeg: str | None = None) -> StemSet:
+           device: str | None = None, progress=None, ffmpeg: str | None = None,
+           session: rf.Session | None = None) -> StemSet:
     """Lay real stems along another version of the song, with what only that version
     has separated from it.
 
@@ -862,9 +674,9 @@ def extend(stem_set: StemSet, other_path: str, work_dir: str,
     rate = _sample_rate(ffmpeg, stem_set.stems[0].path)
     real = {s.name: _decode(ffmpeg, s.path, rate) for s in stem_set.stems}
     stem_length = max(len(audio) for audio in real.values())
-    real = {name: _shifted(audio, 0, stem_length) for name, audio in real.items()}
+    real = {name: place(audio, 0, stem_length) for name, audio in real.items()}
     if stem_set.master:
-        mixdown = _shifted(_decode(ffmpeg, stem_set.master, rate), 0, stem_length)
+        mixdown = place(_decode(ffmpeg, stem_set.master, rate), 0, stem_length)
     else:
         mixdown = sum(real.values())
     other = _decode(ffmpeg, other_path, rate)
@@ -878,7 +690,7 @@ def extend(stem_set: StemSet, other_path: str, work_dir: str,
         out = np.zeros((length, 2), dtype=np.float32)
         for start, end, offset in layout:
             if offset is not None:
-                out[start:end] = _shifted(audio, start - offset, end - start)
+                out[start:end] = place(audio, start - offset, end - start)
         return out
 
     stems_mask = np.zeros(length, dtype=bool)
@@ -922,38 +734,48 @@ def extend(stem_set: StemSet, other_path: str, work_dir: str,
     context = int(CONTEXT_SECONDS * rate)
     names = {name.lower(): name for name in real}
     try:
-        for index, (start, end) in enumerate(stretches):
-            low, high = max(0, start - context), min(length, end + context)
-            clip = _encode(ffmpeg, other[low:high], rate,
-                           os.path.join(scratch, f"stretch {index}.wav"))
-            separated = sep.separate(clip, os.path.join(scratch, f"stretch {index}"),
-                                     separator=separator, model=model, device=device,
-                                     progress=staged(index), ffmpeg=ffmpeg)
-            models = separated.source
-            heard: dict[str, np.ndarray] = {}
-            for stem in separated.stems:
-                into = names.get(SEPARATED_INTO.get(stem.name, stem.name).lower()) \
-                    or names.get(stem.name.lower()) or names.get(VOICE_ELSEWHERE.lower())
-                if into is None:
-                    continue
-                audio = _shifted(_decode(ffmpeg, stem.path, rate), 0, high - low)
-                heard[into] = heard[into] + audio if into in heard else audio
+        with ExitStack() as stack:
+            active_session = session
+            if active_session is None and stretches and separator != "demucs":
+                rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
+                owned = rf.try_session(rf_model, ffmpeg=ffmpeg)
+                if owned is not None:
+                    active_session = stack.enter_context(owned)
+            for index, (start, end) in enumerate(stretches):
+                low, high = max(0, start - context), min(length, end + context)
+                clip = _encode(ffmpeg, other[low:high], rate,
+                               os.path.join(scratch, f"stretch {index}.wav"))
+                sep_kwargs = dict(separator=separator, model=model, device=device,
+                                  progress=staged(index), ffmpeg=ffmpeg)
+                if active_session is not None:
+                    sep_kwargs["session"] = active_session
+                separated = sep.separate(clip, os.path.join(scratch, f"stretch {index}"),
+                                         **sep_kwargs)
+                models = separated.source
+                heard: dict[str, np.ndarray] = {}
+                for stem in separated.stems:
+                    into = names.get(SEPARATED_INTO.get(stem.name, stem.name).lower()) \
+                        or names.get(stem.name.lower()) or names.get(VOICE_ELSEWHERE.lower())
+                    if into is None:
+                        continue
+                    audio = place(_decode(ffmpeg, stem.path, rate), 0, high - low)
+                    heard[into] = heard[into] + audio if into in heard else audio
 
-            # The stems either side, inside the context, set each separated stem's level
-            beside = stems_mask[low:high].copy()
-            beside[start - low:end - low] = False
-            mix_power = float(np.sum(placed_mix[low:high][beside].astype(np.float64) ** 2))
-            low_gain, high_gain = (mix_gain * 10 ** (sign * STEM_GAIN_RANGE_DB / 20)
-                                   for sign in (-1, 1))
-            for name, audio in heard.items():
-                want = float(np.sum(placed[name][low:high][beside].astype(np.float64) ** 2))
-                have = float(np.sum(audio[beside].astype(np.float64) ** 2))
-                gain = mix_gain
-                # A stem all but silent beside the stretch has only bleed to match
-                if want > mix_power * ACTIVE_RATIO and have > 0:
-                    gain = float(np.clip(np.sqrt(want / have), low_gain, high_gain))
-                gains_db[name] = 20 * float(np.log10(gain))
-                sources[name][low:high] = audio * np.float32(gain)
+                # The stems either side, inside the context, set each separated stem's level
+                beside = stems_mask[low:high].copy()
+                beside[start - low:end - low] = False
+                mix_power = float(np.sum(placed_mix[low:high][beside].astype(np.float64) ** 2))
+                low_gain, high_gain = (mix_gain * 10 ** (sign * STEM_GAIN_RANGE_DB / 20)
+                                       for sign in (-1, 1))
+                for name, audio in heard.items():
+                    want = float(np.sum(placed[name][low:high][beside].astype(np.float64) ** 2))
+                    have = float(np.sum(audio[beside].astype(np.float64) ** 2))
+                    gain = mix_gain
+                    # A stem all but silent beside the stretch has only bleed to match
+                    if want > mix_power * ACTIVE_RATIO and have > 0:
+                        gain = float(np.clip(np.sqrt(want / have), low_gain, high_gain))
+                    gains_db[name] = 20 * float(np.log10(gain))
+                    sources[name][low:high] = audio * np.float32(gain)
     except BaseException:
         shutil.rmtree(scratch, ignore_errors=True)
         if os.path.isdir(work_dir) and not os.listdir(work_dir):
@@ -971,7 +793,7 @@ def extend(stem_set: StemSet, other_path: str, work_dir: str,
                 # Taken past its own ends by a fade, so the crossfade has it to fade
                 lead = max(0, start - fade)
                 piece = np.zeros((length, 2), dtype=np.float32)
-                piece[lead:end] = _shifted(stems_audio, lead - offset, end - lead)
+                piece[lead:end] = place(stems_audio, lead - offset, end - lead)
                 out += piece * weight
             elif kind == "separated":
                 out += separated_audio * weight
@@ -1040,53 +862,6 @@ def plain_title(title: str) -> str:
     return _PART_RE.sub("", title) or title
 
 
-def fit_gain(mix: np.ndarray, part: np.ndarray) -> float:
-    """The gain at which an aligned part comes out of the mix most completely.
-
-    Parts are often released louder than they sit in the mix, an instrumental having
-    more room under its limiter. Whatever else is in the mix does not correlate with
-    the part over a whole song, so it does not pull the fit. Neither does whatever of
-    the part itself fails to line up, so this is the gain to subtract at, and reads
-    under the level the part sits at wherever the two are not one waveform.
-    """
-    power = float(np.vdot(part, part))
-    return float(np.vdot(mix, part)) / power if power else 1.0
-
-
-def fit_levels(mix: np.ndarray, parts: dict[str, np.ndarray], rate: int) -> dict[str, float]:
-    """The gain that brings each aligned part to the level it sits at in the mix.
-
-    The fit is on power in bands and not on the waveform, since a part from another
-    master, or one that creeps a few samples against the mix over the song, stops
-    correlating long before it stops being the same sound at the same level. Hot N
-    Cold's acapella wanders 30 samples either way of its mix and correlates with it at
-    0.05, which fit_gain read as 21.5 dB down where this reads 2.7, and the vocal came
-    out 19 dB under two separations of the same mix. Its instrumental, 7 samples out
-    at either end, read 3.3 dB down and 2.0 here, which is also what the intro measures
-    with nobody singing over it.
-
-    Both parts account for the whole mix between them. One alone leaves the rest of
-    the song, which is taken as a level of its own in each band, or all of it would
-    count towards the part. What of the rest still rises and falls with the part reads
-    as the part, 0.2 dB of Hot N Cold's acapella and 0.3 of its instrumental.
-    """
-    def power(audio):
-        # A channel at a time, a part out of phase between the sides is still there
-        return sum(_band_power(audio[:, [side]], rate) for side in (0, 1)).astype(np.float64)
-
-    m = power(mix)
-    p = [power(part) for part in parts.values()]
-    # Every band counts alike, or the fit is of the bass alone
-    weight = 1 / (m.mean(axis=1, keepdims=True) + 1e-20)
-    if len(p) == 1:
-        m, p = m - m.mean(axis=1, keepdims=True), [p[0] - p[0].mean(axis=1, keepdims=True)]
-    squared = np.linalg.lstsq(np.stack([(x * weight).ravel() for x in p], axis=1),
-                              (m * weight).ravel(), rcond=None)[0]
-    # A part whose power the mix does not follow at all has no level to find this way
-    return {name: float(np.sqrt(g)) if g > 0 else abs(fit_gain(mix, part))
-            for (name, part), g in zip(parts.items(), squared)}
-
-
 def null_depth(mix: np.ndarray, remainder: np.ndarray, rate: int) -> float:
     """How many dB the instrumental nulled out of the mix by, leaving `remainder`.
 
@@ -1100,7 +875,7 @@ def null_depth(mix: np.ndarray, remainder: np.ndarray, rate: int) -> float:
 
     def power(audio):
         # A channel at a time, a difference between the sides vanishes from their mean
-        return sum(_band_power(audio[:, [side]], rate, edges) for side in (0, 1))
+        return sum(band_power(audio[:, [side]], rate, edges) for side in (0, 1))
 
     m, r = power(mix), power(remainder)
     level_m, level_r = m.sum(axis=0), r.sum(axis=0)
@@ -1127,7 +902,8 @@ def _stereo_info(ffmpeg: str, name: str, path: str) -> dict:
 def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = None,
              acapella: str | None = None, separator: str = DEFAULT_SEPARATOR,
              model: str | None = None, device: str | None = None, progress=None,
-             ffmpeg: str | None = None) -> StemSet:
+             ffmpeg: str | None = None, on_aligned=None,
+             session: rf.Session | None = None) -> StemSet:
     """Build a StemSet from any two or all of a song's mix, instrumental and acapella.
 
     With a mix, each part is lined up to it and brought to its level, and the mix is
@@ -1158,8 +934,10 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
                 offset = find_offset(audio["mix"], audio[name], rate)
             except ValueError as e:
                 raise ValueError(f"the {name} against the mix: {e}") from None
-            audio[name] = _shifted(audio[name], offset, length)
+            audio[name] = place(audio[name], offset, length)
             offsets[name] = offset / rate
+        if on_aligned is not None:
+            on_aligned(audio, rate)
         parts = {name: audio[name] for name in offsets}
         fitted = {name: fit_gain(audio["mix"], part) for name, part in parts.items()}
         levels = fit_levels(audio["mix"], parts, rate)
@@ -1175,7 +953,9 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
             gains[name] = 20 * float(np.log10(abs(gain) + 1e-12))
     else:
         length = max(len(part) for part in audio.values())
-        audio = {name: _shifted(part, 0, length) for name, part in audio.items()}
+        audio = {name: place(part, 0, length) for name, part in audio.items()}
+        if on_aligned is not None:
+            on_aligned(audio, rate)
 
     vocal, vocals_from, null_db = audio.get("acapella"), "acapella", None
     queue = {}
@@ -1206,26 +986,35 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
     try:
         sums: dict[str, np.ndarray] = {}
         models = None
-        for index, (name, part) in enumerate(queue.items()):
-            path = _encode(ffmpeg, part, rate, os.path.join(scratch, f"{name}.wav"))
-            separated = sep.separate(path, os.path.join(scratch, name), separator=separator,
-                                     model=model, device=device, progress=staged(index),
-                                     ffmpeg=ffmpeg)
-            models = separated.source
-            names = separated.names()
-            for stem in separated.stems:
-                heard = _shifted(_decode(ffmpeg, stem.path, rate), 0, length)
-                into = stem.name
-                # An acapella that would not come out of the mix is still the vocal,
-                # and what the separator heard of it in the mix is the same vocal again
-                if into == GRAFT_STEM and name == "mix":
-                    continue
-                # The parts already say where the vocal is, so voice heard anywhere
-                # else is the separator's mistake and stays with the instruments
-                if into == GRAFT_STEM and VOICE_ELSEWHERE in names and not (
-                        name == "remainder" and vocal is None):
-                    into = VOICE_ELSEWHERE
-                sums[into] = sums[into] + heard if into in sums else heard
+        with ExitStack() as stack:
+            active_session = session
+            if active_session is None and queue and separator != "demucs":
+                rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
+                owned = rf.try_session(rf_model, ffmpeg=ffmpeg)
+                if owned is not None:
+                    active_session = stack.enter_context(owned)
+            for index, (name, part) in enumerate(queue.items()):
+                path = _encode(ffmpeg, part, rate, os.path.join(scratch, f"{name}.wav"))
+                sep_kwargs = dict(separator=separator, model=model, device=device,
+                                  progress=staged(index), ffmpeg=ffmpeg)
+                if active_session is not None:
+                    sep_kwargs["session"] = active_session
+                separated = sep.separate(path, os.path.join(scratch, name), **sep_kwargs)
+                models = separated.source
+                names = separated.names()
+                for stem in separated.stems:
+                    heard = place(_decode(ffmpeg, stem.path, rate), 0, length)
+                    into = stem.name
+                    # An acapella that would not come out of the mix is still the vocal,
+                    # and what the separator heard of it in the mix is the same vocal again
+                    if into == GRAFT_STEM and name == "mix":
+                        continue
+                    # The parts already say where the vocal is, so voice heard anywhere
+                    # else is the separator's mistake and stays with the instruments
+                    if into == GRAFT_STEM and VOICE_ELSEWHERE in names and not (
+                            name == "remainder" and vocal is None):
+                        into = VOICE_ELSEWHERE
+                    sums[into] = sums[into] + heard if into in sums else heard
         if vocal is not None:
             sums[GRAFT_STEM] = sums[GRAFT_STEM] + vocal if GRAFT_STEM in sums else vocal
 

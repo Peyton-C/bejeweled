@@ -16,14 +16,19 @@ compute, so four groups is fixed rather than a setting.
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
+import struct
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
 
 from .. import demucs as dm
 from .. import ffmpeg as ff
 from .. import roformer as rf
-from ..stems import Stem, StemSet
+from pcmusic.stems import Stem, StemSet
 
 # roformer runs BS-Roformer-SW alone. hybrid takes the vocals with a RoFormer vocal
 # model and splits what is left with demucs: +0.52 dB over htdemucs on average against
@@ -92,6 +97,15 @@ _GROUP_OF = {
 }
 
 _H = 0.7071067811865476
+
+# Non-bed groups quieter than this relative to the bed are folded into the bed rather
+# than separated on their own. Across nine Atmos renders against Festival's real stems,
+# -25 and -30 dB both matched four-group SDR to 0.00 dB (cutting Big Dawgs from four
+# groups to two and Say So to three), while -20 dB cost 0.40 dB on Kiss Me More whose
+# height channels sit at -21.8 dB. Splitting C out of the bed was also tested and gained
+# only +0.01 dB on average while regressing Bad Romance by 0.19 dB, so bed stays whole.
+PRUNE_GROUP_DB = -28.0
+_SILENT_GROUP_DB = -90.0
 
 
 def gains(role: str) -> tuple[float, float]:
@@ -245,7 +259,8 @@ def _extract_cover(ffmpeg: str, path: str, info: dict, out_dir: str) -> str | No
 def separate(path: str, work_dir: str, layout: str | None = None,
              separator: str = DEFAULT_SEPARATOR, model: str | None = None,
              device: str | None = None, progress=None, ffmpeg: str | None = None,
-             demucs: str | None = None, audio_separator: str | None = None) -> StemSet:
+             demucs: str | None = None, audio_separator: str | None = None,
+             session: rf.Session | None = None, vocals_only: bool = False) -> StemSet:
     """Separate one mixed file into a StemSet, with the stems written to `work_dir`.
 
     `model` is the demucs model, used by demucs and by the second half of the hybrid,
@@ -261,10 +276,10 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     path = os.path.abspath(path)
     ffmpeg = ff.find_ffmpeg(ffmpeg)
     # Both found before any audio is folded, so a missing tool fails at once
-    if separator != "roformer":
+    if separator == "demucs" or (separator == "hybrid" and not vocals_only):
         demucs = dm.find_demucs(demucs)
         model = model or DEFAULT_MODELS[separator]
-    if separator != "demucs":
+    if separator != "demucs" and session is None:
         audio_separator = rf.find_audio_separator(audio_separator)
 
     info = ff.probe(ffmpeg, path)
@@ -278,39 +293,49 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     mix_dir = os.path.join(scratch, "mix")
     os.makedirs(mix_dir, exist_ok=True)
     try:
-        # Folded to float so a sum over 0 dBFS reaches demucs intact rather than
-        # clipped, and so every group is cut from the same decode
-        submixes = {}
-        for name, channels in plan.items():
-            out = os.path.join(mix_dir, f"{name}.wav")
-            ff.run([ffmpeg, "-v", "error", "-y", "-i", path, "-map", f"0:{stream['index']}",
-                    "-af", pan_filter(layout, channels),
-                    "-c:a", "pcm_f32le", out])
-            submixes[name] = out
+        # Folded to float so a sum over 0 dBFS reaches the separator intact rather than
+        # clipped, and in one FFmpeg pass for multichannel renders so a 16-channel file
+        # is decoded once instead of five times
+        submixes, master_scratch = _fold_submixes(
+            ffmpeg, path, stream["index"], layout, plan, mix_dir, scratch
+        )
+        if len(submixes) > 1:
+            submixes = _prune_submixes(ffmpeg, submixes, mix_dir)
 
         separated = _run_separator(separator, list(submixes.values()),
                                    os.path.join(scratch, "sep"), model, device, progress,
-                                   ffmpeg, demucs, audio_separator)
+                                   ffmpeg, demucs, audio_separator, session=session,
+                                   vocals_only=vocals_only)
 
-        stems = []
-        for stem_name in separated[submixes[next(iter(plan))]]:
+        active_groups = list(submixes)
+        stem_names = list(separated[submixes[active_groups[0]]])
+        stem_outputs = []
+        to_mix = []
+        for stem_name in stem_names:
             parts = [part for sub in submixes.values() for part in separated[sub][stem_name]]
             name = stem_name.capitalize()
             out = os.path.join(work_dir, f"{name}.wav")
             if len(parts) == 1:
                 os.replace(parts[0], out)
             else:
-                ff.mix(ffmpeg, parts, out, ["-c:a", "pcm_f32le"])
-            stems.append(Stem(name=name, path=out))
+                to_mix.append((parts, out))
+            stem_outputs.append((name, out))
+        if len(to_mix) == 1:
+            ff.mix(ffmpeg, to_mix[0][0], to_mix[0][1], ["-c:a", "pcm_f32le"])
+        elif to_mix:
+            with ThreadPoolExecutor(max_workers=min(len(to_mix), os.cpu_count() or 4)) as pool:
+                list(pool.map(
+                    lambda item: ff.mix(ffmpeg, item[0], item[1], ["-c:a", "pcm_f32le"]),
+                    to_mix,
+                ))
+        stems = [Stem(name=name, path=out) for name, out in stem_outputs]
 
         # The stereo file is its own mixdown. A render's mixdown is the plain fold of
         # every channel, which the stems approximate and the groups sum to exactly.
         master = path
-        if len(plan) > 1:
+        if master_scratch is not None:
             master = os.path.join(work_dir, "Master.wav")
-            ff.run([ffmpeg, "-v", "error", "-y", "-i", path, "-map", f"0:{stream['index']}",
-                    "-af", pan_filter(layout, list(range(len(LAYOUTS[layout])))),
-                    "-c:a", "pcm_f32le", master])
+            os.replace(master_scratch, master)
     except BaseException:
         shutil.rmtree(scratch, ignore_errors=True)
         if not os.listdir(work_dir):
@@ -319,13 +344,15 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     shutil.rmtree(scratch, ignore_errors=True)
 
     if separator == "roformer":
-        source = _model_name(rf.STEMS_MODEL)
+        source = _model_name(rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL)
     elif separator == "hybrid":
-        source = f"{_model_name(rf.VOCALS_MODEL)} vocals, demucs {model}"
+        source = (_model_name(rf.VOCALS_MODEL) if vocals_only
+                  else f"{_model_name(rf.VOCALS_MODEL)} vocals, demucs {model}")
     else:
         source = f"demucs {model}"
     if len(LAYOUTS[layout]) > 2:
-        source += f", {layout} render in {len(plan)} groups"
+        noun = "group" if len(active_groups) == 1 else "groups"
+        source += f", {layout} render in {len(active_groups)} {noun}"
     return StemSet(
         title=tags["title"] or os.path.splitext(os.path.basename(path))[0],
         artist=tags["artist"],
@@ -338,18 +365,133 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         stems=stems,
         master=master,
         source=source,
-        extra={"layout": layout, "groups": list(plan), "separator": separator},
+        extra={"layout": layout, "groups": active_groups, "separator": separator},
     )
 
 
+def _fold_submixes(ffmpeg: str, path: str, stream_index: int, layout: str,
+                   plan: dict[str, list[int]], mix_dir: str, scratch: str
+                   ) -> tuple[dict[str, str], str | None]:
+    """Fold every channel group (and the full mixdown for multichannel) to float WAV."""
+    if len(plan) == 1:
+        name, channels = next(iter(plan.items()))
+        out = os.path.join(mix_dir, f"{name}.wav")
+        ff.run([ffmpeg, "-v", "error", "-y", "-i", path, "-map", f"0:{stream_index}",
+                "-af", pan_filter(layout, channels), "-c:a", "pcm_f32le", out])
+        return {name: out}, None
+
+    items = [(name, channels, os.path.join(mix_dir, f"{name}.wav"))
+             for name, channels in plan.items()]
+    master_scratch = os.path.join(scratch, "Master.wav")
+    all_outputs = items + [("master", list(range(len(LAYOUTS[layout]))), master_scratch)]
+    splits = "".join(f"[s{i}]" for i in range(len(all_outputs)))
+    filters = [f"[0:{stream_index}]asplit={len(all_outputs)}{splits}"]
+    cmd = [ffmpeg, "-v", "error", "-y", "-i", path]
+    maps = []
+    for i, (_, channels, out) in enumerate(all_outputs):
+        filters.append(f"[s{i}]{pan_filter(layout, channels)}[o{i}]")
+        maps += ["-map", f"[o{i}]", "-c:a", "pcm_f32le", out]
+    cmd += ["-filter_complex", ";".join(filters), *maps]
+    ff.run(cmd)
+    return {name: out for name, _, out in items}, master_scratch
+
+
+def _wav_rms_db(path: str) -> float:
+    """RMS level in dBFS of a 32-bit float WAV, streaming in small blocks."""
+    with open(path, "rb") as f:
+        header = f.read(12)
+        if len(header) < 12 or header[:4] not in (b"RIFF", b"RF64") or header[8:12] != b"WAVE":
+            return 0.0
+        data_size = None
+        while True:
+            chunk = f.read(8)
+            if len(chunk) < 8:
+                return -120.0
+            kind, size = struct.unpack("<4sI", chunk)
+            if kind == b"data":
+                # RF64 sets size to 0xFFFFFFFF; read until EOF in that case
+                data_size = None if size == 0xFFFFFFFF else size
+                break
+            f.seek(size + (size & 1), os.SEEK_CUR)
+        remaining = data_size
+        sq_sum = 0.0
+        count = 0
+        block_bytes = 1024 * 1024
+        while True:
+            to_read = block_bytes if remaining is None else min(block_bytes, remaining)
+            if to_read <= 0:
+                break
+            raw = f.read(to_read)
+            if not raw:
+                break
+            usable = len(raw) - (len(raw) % 4)
+            if usable:
+                arr = np.frombuffer(raw[:usable], dtype="<f4")
+                sq_sum += float(np.dot(arr.astype(np.float64), arr.astype(np.float64)))
+                count += arr.size
+            if remaining is not None:
+                remaining -= len(raw)
+    if not count or sq_sum <= 0.0:
+        return -120.0
+    rms = math.sqrt(sq_sum / count)
+    return 20.0 * math.log10(rms) if rms > 1e-10 else -120.0
+
+
+def _prune_submixes(ffmpeg: str, submixes: dict[str, str], mix_dir: str) -> dict[str, str]:
+    """Fold silent or near-silent non-bed groups into the bed so they skip separation.
+
+    Preserves the exact stereo sum: dead-silent groups are dropped, while quiet groups
+    with audible floor energy are summed into the bed before separation.
+    """
+    if "bed" not in submixes:
+        return submixes
+    levels = {name: _wav_rms_db(p) for name, p in submixes.items()}
+    bed_db = levels["bed"]
+    if bed_db <= _SILENT_GROUP_DB:
+        return submixes
+
+    kept: dict[str, str] = {"bed": submixes["bed"]}
+    merge_into_bed: list[str] = []
+    for name, wav_path in submixes.items():
+        if name == "bed":
+            continue
+        lvl = levels[name]
+        if lvl - bed_db < PRUNE_GROUP_DB:
+            if lvl > _SILENT_GROUP_DB:
+                merge_into_bed.append(wav_path)
+            else:
+                os.remove(wav_path)
+        else:
+            kept[name] = wav_path
+
+    if merge_into_bed:
+        merged = os.path.join(mix_dir, "bed.merged.wav")
+        ff.mix(ffmpeg, [kept["bed"], *merge_into_bed], merged, ["-c:a", "pcm_f32le"])
+        os.replace(merged, kept["bed"])
+        for old in merge_into_bed:
+            if os.path.exists(old):
+                os.remove(old)
+    return kept
+
+
 def _run_separator(separator, inputs, out_dir, model, device, progress,
-                   ffmpeg, demucs, audio_separator) -> dict[str, dict[str, list[str]]]:
+                   ffmpeg, demucs, audio_separator, session: rf.Session | None = None,
+                   vocals_only: bool = False) -> dict[str, dict[str, list[str]]]:
     """{input: {stem name: [paths that sum to that stem]}} from one separator."""
     if separator == "roformer":
-        found = rf.separate(audio_separator, inputs, out_dir, rf.STEMS_MODEL, ffmpeg, progress)
+        rf_model = rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL
+        found = (session.separate(inputs, out_dir, progress) if session is not None
+                 else rf.separate(audio_separator, inputs, out_dir, rf_model, ffmpeg, progress))
         return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
     if separator == "demucs":
         found = dm.separate(demucs, inputs, out_dir, model, device, progress)
+        return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
+
+    if vocals_only:
+        # Hybrid's vocal pass is already the dedicated RoFormer vocal model
+        found = (session.separate(inputs, out_dir, progress) if session is not None
+                 else rf.separate(audio_separator, inputs, out_dir, rf.VOCALS_MODEL,
+                                  ffmpeg, progress))
         return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
 
     # The hybrid is two passes over every group, each reported as half the job
@@ -359,8 +501,10 @@ def _run_separator(separator, inputs, out_dir, model, device, progress,
         return lambda done, total, *stage: (
             progress(done, total, *stage) if stage else progress(offset * total + done, 2 * total))
 
-    voc = rf.separate(audio_separator, inputs, os.path.join(out_dir, "vocals"),
-                      rf.VOCALS_MODEL, ffmpeg, half(0))
+    voc = (session.separate(inputs, os.path.join(out_dir, "vocals"), half(0))
+           if session is not None
+           else rf.separate(audio_separator, inputs, os.path.join(out_dir, "vocals"),
+                            rf.VOCALS_MODEL, ffmpeg, half(0)))
     rest_of = {p: next(v for k, v in stems.items() if k != "vocals") for p, stems in voc.items()}
     rest = dm.separate(demucs, list(rest_of.values()), os.path.join(out_dir, "rest"),
                        model, device, half(1))

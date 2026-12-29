@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
+
+from pcmusic.stems import NI_SLOTS
 
 from . import __version__, config, jobs, palette as pal
 from .demucs import DemucsError
 from .ffmpeg import FFmpegError
 from .sources.separate import DEFAULT_SEPARATOR, LAYOUTS, SEPARATORS
-from .stems import NI_SLOTS
 from .writers import ni_stem
 
 
@@ -35,12 +37,19 @@ def _add_output_options(parser, with_format=True):
         parser.add_argument("--engine-library",
                             help="the Engine Library folder, for --format engine")
         parser.add_argument("--engine-key", help="Engine DJ's stems key, as hex")
+    _add_analyze_flag(parser)
+
+
+def _add_analyze_flag(parser):
+    parser.add_argument("--analyze", action=argparse.BooleanOptionalAction, default=None,
+                        help="give the stem file a beat grid and section cues, see "
+                             "`bejeweled analyze` (default: on_write under [analyze])")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bejeweled",
-        description="A stem multi-tool for creating Native Instruments stem files.",
+        description="A stem multi-tool for creating, combining, verifying, analysing and styling stems.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -60,6 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
     f_rip.add_argument("--no-cover", action="store_true", help="skip cover art")
     f_rip.add_argument("--keep-countin", action="store_true",
                        help="keep Festival's metronome count-in")
+    f_rip.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                       help="check ripped stems for source separation: excerpt (80s from "
+                            "0:20), full (whole track) or none (default: provenance under "
+                            "[festival], or excerpt)")
 
     p_sep = sub.add_parser("separate", help="split a mixed song into stems")
     p_sep.add_argument("files", nargs="+",
@@ -94,6 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_graft.add_argument("--suffix", help="appended to the title instead of a marker "
                                           "such as '(+RF)'")
     c_graft.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+    c_graft.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                         help="check input stems for source separation: excerpt (80s from "
+                              "0:20), full (whole track) or none (default: provenance under "
+                              "[combine], or excerpt)")
 
     c_ext = comb.add_parser("extend", help="lay real stems along another version of the "
                                            "song, such as an extended mix")
@@ -109,6 +126,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_ext.add_argument("--suffix", help="appended to the title instead of a marker "
                                         "such as '(+RF)'")
     c_ext.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+    c_ext.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                       help="check input stems for source separation: excerpt (80s from "
+                            "0:20), full (whole track) or none (default: provenance under "
+                            "[combine], or excerpt)")
 
     c_asm = comb.add_parser("assemble", help="build stems from a song's mix, instrumental "
                                              "and acapella, any two or all three")
@@ -125,6 +146,10 @@ def build_parser() -> argparse.ArgumentParser:
     c_asm.add_argument("--suffix", help="appended to the title instead of a marker "
                                         "such as '(RF IN)'")
     c_asm.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+    c_asm.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                       help="check input instrumental and acapella for source separation: "
+                            "excerpt (80s from 0:20), full (whole track) or none (default: "
+                            "provenance under [combine], or excerpt)")
 
     # --- verbs that act on stem files, whatever produced them ---
     p_conv = sub.add_parser("convert", help="build a stem file from a folder of stems, or "
@@ -165,6 +190,65 @@ def build_parser() -> argparse.ArgumentParser:
                        help="do not look up cover art for a folder")
     p_conv.add_argument("--suffix", help="appended to the title, e.g. '(ENGINE)'")
     p_conv.add_argument("--no-suffix", action="store_true", help="never append a suffix")
+    p_conv.add_argument("--provenance", choices=jobs.PROVENANCE_MODES, default=None,
+                        help="check stems for source separation: excerpt (80s from 0:20), "
+                             "full (whole track) or none (default: provenance under "
+                             "[local], or none)")
+
+    _add_analyze_flag(p_conv)
+
+    p_an = sub.add_parser("analyze", help="give stem files a beat grid and section cues "
+                                          "that Mixxx reads")
+    p_an.add_argument("files", nargs="+", help=".stem.mp4 files, or other MP4s")
+    p_an.add_argument("--lyrics", metavar="JSON",
+                      help="Apple Music lyrics saved by OutOfTheWoods, for one file "
+                           "(default: the match in the folder under [lyrics])")
+    p_an.add_argument("--no-grid", action="store_true", help="leave the beat grid alone")
+    p_an.add_argument("--no-sections", action="store_true", help="add no section cues")
+    p_an.add_argument("--audio-sections", action=argparse.BooleanOptionalAction, default=None,
+                      help="detect sections from the stem audio with allin1 instead of "
+                           "Apple Music lyrics, or --no-audio-sections to skip the fallback "
+                           "when lyrics are missing")
+    p_an.add_argument("--phrases", action="store_true",
+                      help="a cue for every block of lines Apple times, Verse 1a, Verse 1b, "
+                           "rather than one for each section")
+    count = p_an.add_mutually_exclusive_group()
+    count.add_argument("--double", action="store_const", dest="tempo", const=2,
+                       help="count the grid at double the tempo Beat This hears, such as "
+                            "half-time hip-hop")
+    count.add_argument("--half", action="store_const", dest="tempo", const=0.5,
+                       help="count the grid at half the tempo Beat This hears")
+    p_an.add_argument("--mixxx", action=argparse.BooleanOptionalAction, default=None,
+                      help="also write the grid, and section cues on hotcues 9 to 32, to "
+                           "Mixxx's library, for tracks already in it (default: write "
+                           "under [mixxx])")
+    p_an.add_argument("--mixxx-library", help="mixxxdb.sqlite, or the folder holding it")
+    p_an.add_argument("--replace-grid", action="store_true",
+                      help="replace a grid whose BPM is locked in Mixxx's library, which "
+                           "is otherwise kept")
+    p_an.add_argument("--replace-cues", action="store_true",
+                      help="replace hotcues 9 to 32 in Mixxx's library that bejeweled did "
+                           "not set, which are otherwise kept")
+
+    p_det = sub.add_parser("detect", help="check whether stems come from source separation")
+    p_det.add_argument("files", nargs="+", metavar="file",
+                       help="a .stem.mp4, a single stem with --reference, or two loose stems")
+    p_det.add_argument("-r", "--reference", action="append", metavar="MIX",
+                       help="reference mix to score against; repeat to score multiple "
+                            "references separately (e.g. stereo and Atmos)")
+    p_det.add_argument("--streams", metavar="A,B",
+                       help="two audio stream indices in one muxed container, e.g. 1,2")
+    p_det.add_argument("--mix-stream", type=int, metavar="N",
+                       help="mix audio stream index in the same container, for --streams")
+    p_det.add_argument("--start", type=float, metavar="SECONDS",
+                       help="start of the excerpt to analyse, in seconds")
+    p_det.add_argument("--duration", type=float, metavar="SECONDS",
+                       help="length of the excerpt to analyse, in seconds")
+    p_det.add_argument("--json", action="store_true",
+                       help="print the raw pcmusic.provenance JSON report")
+    p_det.add_argument("--write", action="store_true",
+                       help="store the provenance summary in the MP4 file's "
+                            "bejeweled:provenance tag (off by default)")
 
     p_color = sub.add_parser("recolor", help="restyle existing stem files in place")
     p_color.add_argument("files", nargs="+")
@@ -196,8 +280,8 @@ def main(argv: list[str] | None = None) -> int:
         handler = {"graft": _graft, "extend": _extend, "assemble": _assemble}[args.action]
     else:
         handler = {
-            "separate": _separate, "convert": _convert, "recolor": _recolor,
-            "palette": _palette, "info": _info, "config": _config, "mcp": _mcp,
+            "separate": _separate, "convert": _convert, "analyze": _analyze, "detect": _detect,
+            "recolor": _recolor, "palette": _palette, "info": _info, "config": _config, "mcp": _mcp,
         }[args.command]
 
     try:
@@ -242,7 +326,8 @@ def _rip(args) -> int:
         track, args.out, cfg, keys=args.keys, suffix=args.suffix, no_suffix=args.no_suffix,
         cover=not args.no_cover, trim_countin=not args.keep_countin, fmt=args.format,
         codec=args.codec, palette=args.palette, engine_library=args.engine_library,
-        engine_key=args.engine_key, progress=progress,
+        engine_key=args.engine_key, progress=progress, analyze=args.analyze,
+        provenance=args.provenance,
     )
     print()
 
@@ -269,6 +354,11 @@ def _report(written, wrote_track=True) -> None:
     elif wrote_track:
         print(f"wrote {written.path}")
     _report_multitrack(written.stem_set)
+    if written.stem_set.extra.get("analysis"):
+        _report_analysis(written.stem_set.extra["analysis"])
+    if written.stem_set.extra.get("provenance"):
+        _report_rip_provenance(written.stem_set.extra["provenance"],
+                               written.stem_set.extra.get("provenance_mode"))
     if written.engine_stems:
         print(f"wrote {written.engine_stems}")
 
@@ -312,15 +402,68 @@ def _separate(args) -> int:
     if len(files) == 1:
         return _separate_one(files[0], args, cfg)
 
-    # A batch carries on past a bad file rather than losing the rest of the run
+    # A batch keeps one RoFormer worker warm and overlaps CPU encoding with the next
+    # separation, carrying on past a bad file rather than losing the rest of the run
+    import threading
+
+    print_lock = threading.Lock()
+    progress_open = [False]
+
+    def _clear_progress() -> None:
+        if progress_open[0]:
+            print()
+            progress_open[0] = False
+
+    def on_start(number, total, path):
+        with print_lock:
+            _clear_progress()
+            print(f"[{number}/{total}] {os.path.basename(path)}", flush=True)
+
+    def progress_factory(number, total, path):
+        last = [None]
+
+        def progress(done, span, stage="separating"):
+            if not span:
+                return
+            percent = done * 100 // span
+            if (stage, percent) != last[0]:
+                with print_lock:
+                    if last[0] and last[0][0] != stage:
+                        print()
+                    last[0] = (stage, percent)
+                    print(f"\r  {stage} {percent}%", end="", flush=True)
+                    progress_open[0] = True
+
+        return progress
+
+    def on_done(number, total, path, written):
+        with print_lock:
+            _clear_progress()
+            layout = written.stem_set.extra["layout"]
+            groups = written.stem_set.extra["groups"]
+            if layout not in ("mono", "stereo"):
+                noun = "group" if len(groups) == 1 else "groups"
+                print(f"  read as {layout}, separated in {len(groups)} {noun}: {', '.join(groups)}")
+            _report(written)
+
     failed = []
-    for number, path in enumerate(files, 1):
-        print(f"[{number}/{len(files)}] {os.path.basename(path)}")
-        try:
-            _separate_one(path, args, cfg)
-        except (FFmpegError, DemucsError, ValueError, RuntimeError, FileNotFoundError) as e:
-            print(f"\n  error: {e}", file=sys.stderr)
+
+    def on_error(number, total, path, exc):
+        with print_lock:
+            _clear_progress()
+            print(f"  error ({os.path.basename(path)}): {exc}", file=sys.stderr)
             failed.append(path)
+
+    jobs.separate_batch(
+        files, args.out, cfg, separator=args.separator, layout=args.layout,
+        model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
+        fmt=args.format, codec=args.codec, palette=args.palette,
+        engine_library=args.engine_library, engine_key=args.engine_key,
+        analyze=args.analyze, on_start=on_start, on_done=on_done, on_error=on_error,
+        progress_factory=progress_factory,
+    )
+    with print_lock:
+        _clear_progress()
     if failed:
         print(f"\n{len(failed)} of {len(files)} failed:", file=sys.stderr)
         for path in failed:
@@ -353,20 +496,24 @@ def _separate_one(path, args, cfg) -> int:
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
+        analyze=args.analyze,
     )
     print()
 
     layout = written.stem_set.extra["layout"]
     groups = written.stem_set.extra["groups"]
-    if len(groups) > 1:
-        print(f"  read as {layout}, separated in {len(groups)} groups: {', '.join(groups)}")
+    if layout not in ("mono", "stereo"):
+        noun = "group" if len(groups) == 1 else "groups"
+        print(f"  read as {layout}, separated in {len(groups)} {noun}: {', '.join(groups)}")
 
     _report(written)
     return 0
 
 
 def _clock(seconds: float) -> str:
-    return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
+    tenths = round(seconds * 10)
+    minutes, rem = divmod(tenths, 600)
+    return f"{minutes}:{rem / 10:04.1f}"
 
 
 def _graft(args) -> int:
@@ -377,6 +524,8 @@ def _graft(args) -> int:
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
+        analyze=args.analyze, provenance=args.provenance,
+        on_provenance=_report_input_provenance,
     )
     print()
 
@@ -399,6 +548,8 @@ def _extend(args) -> int:
         model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=_stages(),
+        analyze=args.analyze, provenance=args.provenance,
+        on_provenance=_report_input_provenance,
     )
     print()
 
@@ -424,7 +575,8 @@ def _assemble(args) -> int:
         title=args.title, separator=args.separator, model=args.model, device=args.device,
         suffix=args.suffix, no_suffix=args.no_suffix, fmt=args.format, codec=args.codec,
         palette=args.palette, engine_library=args.engine_library,
-        engine_key=args.engine_key, progress=_stages(),
+        engine_key=args.engine_key, progress=_stages(), analyze=args.analyze,
+        provenance=args.provenance, on_provenance=_report_input_provenance,
     )
     print()
 
@@ -474,6 +626,7 @@ def _convert(args) -> int:
         raise FileNotFoundError(f"no cover image at {args.cover}")
 
     cfg = config.load()
+    jobs.convert_provenance_mode(args.provenance, cfg)
     with tempfile.TemporaryDirectory(prefix="bejeweled-cover-") as work:
         args.cover = args.cover or _album_cover(args, cfg, work)
         return _convert_all(args, cfg)
@@ -505,7 +658,7 @@ def _convert_all(args, cfg) -> int:
     # As with separate, a batch carries on past a bad one
     failed = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        running = {pool.submit(_convert_one, target, args, cfg): target
+        running = {pool.submit(_convert_one, target, args, cfg, parallel_ni=workers <= 2): target
                    for target in args.inputs}
         try:
             for number, done in enumerate(as_completed(running), 1):
@@ -550,7 +703,7 @@ def _assignments(specs):
     return pairs
 
 
-def _convert_one(target, args, cfg):
+def _convert_one(target, args, cfg, *, parallel_ni: bool = True):
     """Convert one input, returning what was written and whether the track itself was."""
     from .sources import local
 
@@ -567,13 +720,17 @@ def _convert_one(target, args, cfg):
             raise ValueError(f"{os.path.basename(target)} is already a stem file")
         if args.format == "files":
             if len(args.inputs) > 1:
-                return jobs.stem_file_to_files(target, parent=args.out), True
-            return jobs.stem_file_to_files(target, args.out), True
+                return jobs.stem_file_to_files(
+                    target, parent=args.out, cfg=cfg, provenance=args.provenance), True
+            return jobs.stem_file_to_files(
+                target, args.out, cfg=cfg, provenance=args.provenance), True
         return jobs.stem_file_to_engine(target, cfg, engine_library=args.engine_library,
-                                        engine_key=args.engine_key), False
+                                        engine_key=args.engine_key,
+                                        provenance=args.provenance), False
 
     if args.format == "files":
         raise ValueError(f"{target} is already a folder of stems")
+    prov_mode = jobs.convert_provenance_mode(args.provenance, cfg)
     fmt = args.format or cfg.get("output", {}).get("format")
     engine = jobs.engine_target(fmt if fmt == "engine" else "ni-stem", cfg,
                                 args.engine_library, args.engine_key)
@@ -595,7 +752,7 @@ def _convert_one(target, args, cfg):
     if suffix:
         stem_set.title = f"{stem_set.title} {suffix}"
     if cfg.get("metadata", {}).get("write_comment", True):
-        stem_set.comment = stem_set.describe_source(__version__)
+        stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 
     out_path = os.path.join(
         os.path.dirname(os.path.normpath(target)) or ".",
@@ -612,10 +769,405 @@ def _convert_one(target, args, cfg):
         merge = dict(zip(names, NI_SLOTS))
     else:
         merge = {"Lead": "Other"} if stem_set.get("Lead") else None
-    jobs.write_ni(stem_set, out_path, cfg, merge=merge, codec=args.codec,
-                  palette=args.palette, names=names, find_cover=not args.no_cover)
-    stems = engine and jobs.write_engine(stem_set, out_path, engine, merge)
+    with jobs.engine_encode(stem_set, engine, merge) as finish_engine:
+        jobs.write_ni(stem_set, out_path, cfg, merge=merge, codec=args.codec,
+                      palette=args.palette, names=names, find_cover=not args.no_cover,
+                      parallel=parallel_ni)
+        jobs.after_write(stem_set, out_path, cfg, args.analyze)
+        if prov_mode != "none":
+            prov = jobs.check_stem_provenance(out_path, prov_mode, cfg)
+            stem_set.extra["provenance"] = prov
+            stem_set.extra["provenance_mode"] = prov_mode
+            if prov is not None and jobs.should_write_provenance(cfg):
+                jobs.write_provenance_tag(out_path, prov, subject="stems", scope=prov_mode)
+        stems = finish_engine(out_path)
     return jobs.Written(out_path, stem_set, stems), True
+
+
+def _analyze(args) -> int:
+    if args.lyrics and len(args.files) > 1:
+        raise ValueError("--lyrics is one song's, so it takes one file")
+    if args.no_grid and args.no_sections:
+        raise ValueError("--no-grid and --no-sections leave nothing to do")
+    if args.no_grid and args.tempo:
+        raise ValueError("--double and --half change the grid, which --no-grid leaves alone")
+    if args.no_sections and args.audio_sections is True:
+        raise ValueError("--audio-sections adds sections, which --no-sections leaves alone")
+    if args.lyrics and args.audio_sections is True:
+        raise ValueError("--lyrics and --audio-sections pick two sources for sections")
+    from pcmusic.mixxx import MixxxError
+
+    cfg = config.load()
+    failed = []
+    for number, path in enumerate(args.files, 1):
+        if len(args.files) > 1:
+            print(f"[{number}/{len(args.files)}] {os.path.basename(path)}")
+        try:
+            result = jobs.analyze_file(
+                path, cfg, grid=not args.no_grid, lyrics=args.lyrics,
+                sections=not args.no_sections, audio_sections=args.audio_sections,
+                mixxx=args.mixxx, mixxx_library=args.mixxx_library,
+                replace_grid=args.replace_grid, replace_cues=args.replace_cues,
+                tempo=args.tempo, phrases=args.phrases)
+        except MixxxError:
+            # Mixxx open or library missing, which every file after would meet too
+            raise
+        except (FFmpegError, ValueError, RuntimeError, FileNotFoundError) as e:
+            if len(args.files) == 1 or "Beat This" in str(e) or "PyTorch" in str(e):
+                raise
+            print(f"  error: {e}", file=sys.stderr)
+            failed.append(path)
+            continue
+        _report_analysis(result, sections=not args.no_sections)
+    if failed:
+        print(f"\n{len(failed)} of {len(args.files)} failed:", file=sys.stderr)
+        for path in failed:
+            print(f"  {path}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _report_analysis(result, sections: bool = True) -> None:
+    grid = result.grid
+    if grid is not None:
+        line = f"  grid {grid.bpm:.2f} BPM from {grid.beat_zero:.3f}s"
+        if result.grid_source != "mix":
+            line += f", from the {result.grid_source}"
+        if grid.changes:
+            line += ", then " + ", ".join(f"{c['bpm']:.2f} at {_clock(c['time'])}"
+                                         for c in grid.changes)
+        print(line)
+        for stretch in result.drift:
+            start, end = stretch["seconds"]
+            first, last = stretch["bpm"]
+            print(f"  follows the music {_clock(start)}-{_clock(end)}, {first:.1f} to {last:.1f} BPM")
+        if not result.downbeat_found:
+            print("  no downbeat heard, check bar one")
+        if grid.beats_per_bar != 4:
+            # Mixxx counts every bar as four beats
+            print(f"  {grid.beats_per_bar} beats to the bar, Mixxx will draw bars of four")
+        for begin, end in result.off_grid:
+            print(f"  off the grid {_clock(begin)}-{_clock(end)}")
+    elif result.grid_error:
+        print(f"  no grid: {result.grid_error}")
+    if not sections:
+        return _report_mixxx(result.mixxx)
+    if result.cues:
+        if result.lyrics_error and result.sections_source == "audio":
+            print(f"  skipped lyrics ({result.lyrics_error}), using audio")
+        origin = " (from audio)" if result.sections_source == "audio" else ""
+        print("  " + ", ".join(f"{cue.label or '?'} {_clock(cue.start)}" for cue in result.cues)
+              + origin)
+        if result.left_out:
+            print(f"  past hotcue 32, left out: {', '.join(result.left_out)}")
+        if result.mixxx is None:
+            print("  sections go into Mixxx's library, on hotcues 9 to 32, with --mixxx")
+    elif result.lyrics_error:
+        print(f"  no sections: {result.lyrics_error}")
+    elif result.sections_error:
+        print(f"  no sections: {result.sections_error}")
+    elif not result.lyrics and result.sections_source is None:
+        print("  no sections, no lyrics found for it")
+    else:
+        print("  no sections, the lyrics have none" if result.sections_source == "lyrics"
+              else "  no sections found in the audio")
+    _report_mixxx(result.mixxx)
+
+
+def _report_mixxx(done) -> None:
+    if done is not None:
+        if not done["in_library"]:
+            print("  not in Mixxx's library, it reads the tags when it imports the file")
+        else:
+            if done["grid"]:
+                print("  wrote the grid to Mixxx's library")
+            elif done["locked"]:
+                print("  kept the grid the track has in Mixxx, its BPM is locked, pass "
+                      "--replace-grid to replace it")
+            if done["cues"]:
+                print(f"  wrote {done['cues']} section cues to Mixxx's library, from hotcue 9")
+                if done["moved"]:
+                    print(f"  took {done['moved']} section cues an earlier version put on 1 to 8 off them")
+            elif done["kept_cues"]:
+                print(f"  kept the {done['kept_cues']} hotcues the track has on 9 to 32 in "
+                      "Mixxx, pass --replace-cues to replace them")
+
+
+def _stream_pair(spec: str | None) -> tuple[int, int] | None:
+    """Two distinct non-negative stream indices from `--streams A,B`, or None."""
+    if spec is None:
+        return None
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 2:
+        raise ValueError("--streams takes two audio stream indices, such as 1,2")
+    try:
+        a, b = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise ValueError("--streams takes two integer stream indices, such as 1,2") from None
+    if a < 0 or b < 0 or a == b:
+        raise ValueError("--streams takes two distinct non-negative stream indices")
+    return (a, b)
+
+
+def _signed(val: float | None) -> str:
+    return "n/a" if val is None else f"{val:+.3f}"
+
+
+def _format_alignment(al: dict) -> str:
+    parts = []
+    if al.get("coherence") is not None:
+        coh = f"coherence {al['coherence']:.2f}"
+        if al.get("coherence_ratio") is not None:
+            coh += f" (ratio {al['coherence_ratio']:.2f})"
+        parts.append(coh)
+    else:
+        parts.append("coherence n/a")
+    if al.get("coverage") is not None:
+        parts.append(f"coverage {al['coverage'] * 100:.0f}%")
+    segs = [s for s in (al.get("segments") or []) if s.get("coherent")]
+    if len(segs) == 1:
+        seg = segs[0]
+        if seg.get("offset_ms") is not None:
+            parts.append(f"offset {seg['offset_ms']:+.2f} ms")
+        if seg.get("drift_ppm") is not None:
+            parts.append(f"drift {seg['drift_ppm']:+.1f} ppm")
+    elif len(segs) > 1:
+        drifts = [s["drift_ppm"] for s in segs if s.get("drift_ppm") is not None]
+        seg_info = f"{len(segs)} segments"
+        if drifts:
+            seg_info += f", drift {min(drifts):+.1f} to {max(drifts):+.1f} ppm"
+        parts.append(seg_info)
+    return ", ".join(parts)
+
+
+def _format_standalone_metrics(m: dict) -> str:
+    parts = [f"pa_wk {_signed(m.get('pa_wk'))}"]
+    if m.get("wk_side") is not None:
+        parts.append(f"wk_side {_signed(m['wk_side'])}")
+    if m.get("pa_wk_leak_rescored") is not None:
+        parts.append(f"leak {_signed(m['pa_wk_leak_rescored'])}")
+    if m.get("pa_wk_multiband") is not None:
+        parts.append(f"multiband {_signed(m['pa_wk_multiband'])}")
+    support = []
+    if m.get("n_eff") is not None:
+        support.append(f"n_eff {m['n_eff']:.1f}")
+    if m.get("active_seconds") is not None:
+        support.append(f"active {m['active_seconds']:.1f}s")
+    line = ", ".join(parts)
+    if support:
+        line += f" ({', '.join(support)})"
+    return line
+
+
+def _format_section_row(sec: dict, *, show_verdict: bool = True) -> str:
+    span = (f"{_clock(sec['start'])}-{_clock(sec['end'])}"
+            if sec.get("start") is not None and sec.get("end") is not None else "?")
+    label = sec.get("pair") or sec.get("stem") or ""
+    label_part = f"  {label}" if label else ""
+    if "pa_wk" in sec:
+        score_part = f"pa_wk {_signed(sec.get('pa_wk'))}"
+        if sec.get("wk_side") is not None:
+            score_part += f", wk_side {_signed(sec['wk_side'])}"
+    else:
+        score_part = f"pa {_signed(sec.get('pa'))}"
+        if sec.get("pa_side") is not None:
+            score_part += f", side {_signed(sec['pa_side'])}"
+    verdict = sec.get("verdict")
+    verdict_part = (f"  {verdict}" if show_verdict and verdict
+                    and not (verdict == "inconclusive"
+                             and sec.get("reason_codes") == ["localized_shared_phase"])
+                    else "")
+    sec_reasons = ", ".join(sec.get("reason_codes") or [])
+    return (f"{span}{label_part}{verdict_part}  {score_part}"
+            + (f"  [{sec_reasons}]" if sec_reasons else ""))
+
+
+def _report_standalone_sub(name: str, sub: dict, *, show_sections: bool = True) -> None:
+    sub_m = sub.get("measurements") or {}
+    print(f"  standalone {name}: {sub['verdict']}, {_format_standalone_metrics(sub_m)}")
+    sub_reasons = [r for r in (sub.get("reason_codes") or [])
+                   if r != "independent_residual_phase"]
+    if sub_reasons:
+        print(f"    reasons: {', '.join(sub_reasons)}")
+    if sub.get("alignment"):
+        print(f"    alignment: {_format_alignment(sub['alignment'])}")
+    if show_sections:
+        flagged = [s for s in (sub.get("sections") or [])
+                   if s.get("verdict") == "likely_separated"]
+        for sec in flagged:
+            print(f"    section: {_format_section_row(sec)}")
+
+
+def _report_provenance_one(doc: dict, *, show_full_ref: bool = False) -> None:
+    mode = doc["mode"]
+    print(f"verdict: {doc['verdict']} ({mode})")
+    ref = doc.get("reference")
+    if isinstance(ref, dict) and ref.get("kind") == "external":
+        ref_label = ref.get("path") if show_full_ref else (ref.get("name") or ref.get("path"))
+        if ref_label:
+            print(f"  reference: {ref_label}")
+    reasons = doc.get("reason_codes") or []
+    if reasons:
+        print(f"  reasons: {', '.join(reasons)}")
+
+    m = doc.get("measurements") or {}
+    if mode == "standalone":
+        print(f"  {_format_standalone_metrics(m)}")
+        if doc.get("alignment"):
+            print(f"  alignment: {_format_alignment(doc['alignment'])}")
+    elif mode == "paired":
+        parts = [f"pa {_signed(m.get('pa'))}"]
+        if m.get("pa_side") is not None:
+            parts.append(f"side {_signed(m['pa_side'])}")
+        if m.get("max_abs_pa") is not None:
+            parts.append(f"max|pa| {m['max_abs_pa']:.3f}")
+        if m.get("pa_leak_rescored") is not None:
+            parts.append(f"leak {_signed(m['pa_leak_rescored'])}")
+        if m.get("lag_ms") is not None:
+            parts.append(f"lag {m['lag_ms']:+.2f} ms")
+        support = []
+        if m.get("n_eff") is not None:
+            support.append(f"n_eff {m['n_eff']:.1f}")
+        if m.get("active_seconds") is not None:
+            support.append(f"active {m['active_seconds']:.1f}s")
+        line = ", ".join(parts)
+        if support:
+            line += f" ({', '.join(support)})"
+        print(f"  {line}")
+        for name, sub in (m.get("standalone") or {}).items():
+            # Paired mode keeps standalone sections nested under measurements.standalone
+            _report_standalone_sub(name, sub, show_sections=True)
+    elif mode == "stem_set":
+        pairs = m.get("pairs") or {}
+        width = max((len(k) for k in pairs), default=0)
+        for key, p in pairs.items():
+            print(f"  {key:<{width}}  pa {_signed(p.get('pa'))}  "
+                  f"side {_signed(p.get('pa_side'))}  leak {_signed(p.get('pa_leak_rescored'))}")
+        two = m.get("two_part")
+        if isinstance(two, dict):
+            print(f"  two-part ({two.get('vocal_slot')} vs backing): "
+                  f"pa {_signed(two.get('pa'))}, side {_signed(two.get('pa_side'))}, "
+                  f"leak {_signed(two.get('pa_leak_rescored'))}")
+        s0 = m.get("stream0_sum_check")
+        if isinstance(s0, dict) and s0.get("is_stem_sum"):
+            db = f" ({s0['residual_db']:.1f} dB residual)" if s0.get("residual_db") is not None else ""
+            print(f"  stream 0: synthesized stem sum{db}")
+        for name, sub in (m.get("standalone") or {}).items():
+            # stem_set already promotes standalone likely_separated spans to top-level sections
+            _report_standalone_sub(name, sub, show_sections=False)
+
+    sections = doc.get("sections") or []
+    if mode == "standalone":
+        flagged = [s for s in sections if s.get("verdict") == "likely_separated"
+                   or (len(sections) > 1 and "low_alignment_coherence" in (s.get("reason_codes") or []))]
+    else:
+        flagged = sections
+    if flagged:
+        # Full-song separated stem files can have dozens of flagged spans across six pairs;
+        # summarize them so the verdict stays visible, keeping full spans for localized hits.
+        if mode != "standalone" and doc.get("verdict") == "likely_separated" and len(flagged) > 6:
+            counts: dict[str, int] = {}
+            for sec in flagged:
+                key = sec.get("pair") or sec.get("stem") or "pair"
+                counts[key] = counts.get(key, 0) + 1
+            summary = ", ".join(f"{k}: {n}" for k, n in counts.items())
+            print(f"  sections: {len(flagged)} flagged spans ({summary}; pass --json for timestamps)")
+        else:
+            print("  sections:")
+            for sec in flagged:
+                print(f"    {_format_section_row(sec)}")
+
+
+def _report_provenance_summary(doc: dict, scope: str | None = None, *,
+                               label: str = "provenance") -> None:
+    reasons = [r for r in (doc.get("reason_codes") or []) if r != "synthesized_stream0_mix"]
+    if not reasons:
+        reasons = list(doc.get("reason_codes") or [])
+    if (doc.get("confounders") or {}).get("unconfirmed_without_mix"):
+        reasons.append("pass --mix to confirm")
+    reason_part = f" ({', '.join(reasons)})" if reasons else ""
+    ref = doc.get("reference") or {}
+    window = ""
+    if scope == "excerpt" and ref.get("excerpt_duration") is not None:
+        start = ref.get("excerpt_start") or 0.0
+        window = f" [{_clock(start)}-{_clock(start + ref['excerpt_duration'])}]"
+    print(f"  {label}: {doc['verdict']}{reason_part}{window}", flush=True)
+
+    mode = doc.get("mode")
+    if mode == "paired" and doc.get("verdict") != "likely_real":
+        standalone = (doc.get("measurements") or {}).get("standalone")
+        if isinstance(standalone, dict):
+            for name, sub in standalone.items():
+                sub_reasons = [r for r in (sub.get("reason_codes") or [])
+                               if r != "independent_residual_phase"]
+                sub_reason_part = f" ({', '.join(sub_reasons)})" if sub_reasons else ""
+                print(f"    {name}: {sub['verdict']}{sub_reason_part}", flush=True)
+                flagged_sub = [s for s in (sub.get("sections") or [])
+                               if s.get("verdict") == "likely_separated"]
+                for sec in flagged_sub[:4]:
+                    print(f"      {_format_section_row(sec)}", flush=True)
+                if len(flagged_sub) > 4:
+                    print(f"      ... {len(flagged_sub) - 4} more spans, "
+                          "run `bejeweled detect` for details", flush=True)
+
+    if doc.get("verdict") == "inconclusive" and doc.get("sections"):
+        if mode == "standalone":
+            flagged = [s for s in doc["sections"] if s.get("verdict") == "likely_separated"]
+        else:
+            flagged = doc["sections"]
+        for sec in flagged[:4]:
+            print(f"    {_format_section_row(sec)}", flush=True)
+        if len(flagged) > 4:
+            print(f"    ... {len(flagged) - 4} more spans, "
+                  "run `bejeweled detect` for details", flush=True)
+
+
+def _report_rip_provenance(doc: dict, scope: str | None = None) -> None:
+    _report_provenance_summary(doc, scope, label="provenance")
+
+
+def _report_input_provenance(doc: dict, scope: str | None = None) -> None:
+    mode = doc.get("mode")
+    if mode == "standalone":
+        part = next(iter(doc.get("role_mapping") or {}), "part")
+        label = f"input {part}"
+    elif mode == "paired":
+        label = "input parts"
+    else:
+        label = "input stems"
+    _report_provenance_summary(doc, scope, label=label)
+
+
+def _report_provenance(payload: dict) -> None:
+    if "results" in payload:
+        docs = payload["results"]
+        names = [
+            (d.get("reference") or {}).get("name")
+            for d in docs
+            if isinstance(d.get("reference"), dict) and d["reference"].get("kind") == "external"
+        ]
+        show_full = len(names) != len(set(names))
+        for index, doc in enumerate(docs):
+            if index:
+                print()
+            _report_provenance_one(doc, show_full_ref=show_full)
+    else:
+        _report_provenance_one(payload)
+
+
+def _detect(args) -> int:
+    cfg = config.load()
+    streams = _stream_pair(args.streams)
+    payload = jobs.detect_provenance(
+        args.files, cfg, references=args.reference, streams=streams,
+        mix_stream=args.mix_stream, start=args.start, duration=args.duration,
+        write=args.write,
+    )
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        _report_provenance(payload)
+    return 0
 
 
 def _recolor(args) -> int:
@@ -664,6 +1216,44 @@ def _palette(args) -> int:
     return 0
 
 
+def _report_stored_provenance(tag: dict) -> None:
+    reasons = [r for r in (tag.get("reason_codes") or []) if r != "synthesized_stream0_mix"]
+    if not reasons:
+        reasons = list(tag.get("reason_codes") or [])
+    if tag.get("unconfirmed_without_mix"):
+        reasons.append("pass --mix to confirm")
+    reason_part = f" ({', '.join(reasons)})" if reasons else ""
+
+    prefix = ""
+    if tag.get("subject") == "input":
+        if tag.get("part"):
+            prefix = f"input {tag['part']}: "
+        elif tag.get("mode") == "paired":
+            prefix = "input parts: "
+        else:
+            prefix = "input stems: "
+
+    scope_part = ""
+    excerpt = tag.get("excerpt")
+    if (tag.get("scope") == "excerpt" and isinstance(excerpt, dict)
+            and excerpt.get("duration") is not None):
+        start = excerpt.get("start") or 0.0
+        scope_part = f" [excerpt {_clock(start)}-{_clock(start + excerpt['duration'])}]"
+    elif tag.get("scope"):
+        scope_part = f" [{tag['scope']}]"
+
+    versions = [f"{k} {tag[k]}" for k in ("bejeweled", "pcmusic", "estimator") if tag.get(k)]
+    ver_part = f" ({', '.join(versions)})" if versions else ""
+    print(f"  provenance  {prefix}{tag.get('verdict')}{reason_part}{scope_part}{ver_part}")
+    parts = tag.get("parts")
+    if isinstance(parts, dict) and tag.get("verdict") != "likely_real":
+        for name, sub in parts.items():
+            sub_reasons = [r for r in (sub.get("reason_codes") or [])
+                           if r != "independent_residual_phase"]
+            sub_part = f" ({', '.join(sub_reasons)})" if sub_reasons else ""
+            print(f"    {name}: {sub.get('verdict')}{sub_part}")
+
+
 def _info(args) -> int:
     for path in args.files:
         metadata = ni_stem.read_metadata(path)
@@ -674,6 +1264,9 @@ def _info(args) -> int:
         print(f"  version {metadata.get('version')}")
         for entry in metadata.get("stems", []):
             print(f"  {entry.get('name'):<7} {entry.get('color')}")
+        stored = jobs.read_provenance_tag(path)
+        if stored is not None:
+            _report_stored_provenance(stored)
     return 0
 
 

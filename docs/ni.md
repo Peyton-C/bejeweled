@@ -61,9 +61,27 @@ Native Instruments allows AAC and ALAC. Mixxx is more permissive and accepts any
 Set it with `--codec`, or under `[output]` in the config. Writing anything other than AAC or ALAC produces a file Mixxx reads and Traktor may not.
 
 ## Colours
-Each stem carries its own colour, stored in the file rather than chosen by the player, so the palette bejeweled writes is what you see on screen. This makes it an accessibility setting, see [Colours](../README.md#colours) for how to configure it.
+Each stem carries its own colour, stored in the file rather than chosen by the player, so the palette bejeweled writes is what Mixxx shows on screen.
 
-bejeweled can also restyle existing stem files, including ones it did not create. `bejeweled recolor` replaces the colours in place and never touches the audio, so it is instant whatever the file size and lossless by construction.
+```sh
+bejeweled palette
+bejeweled palette --background "#333941,#413C33"
+bejeweled festival rip "Kill Bill" --palette vivid-dark
+bejeweled recolor *.stem.mp4 --palette vivid-dark
+```
+
+bejeweled scores palettes on two criteria: visibility against the deck background using the WCAG 2.1 non-text contrast ratio (3:1 floor), and distinguishability between stems using CIEDE2000. Skins that give each deck its own background, such as Deere's `#333941` and `#413C33`, can be passed as a list and a palette is judged on its worst background. The default `okabe-ito` palette falls below the 3:1 floor on lighter dark skins like Deere, so switch to `vivid-dark` or a custom palette there.
+
+| Name | For |
+| --- | --- |
+| `okabe-ito` | Colourblind-safe default, matching stemgen and NI tooling |
+| `vivid-dark` | Same hues at higher luminance, for dark skins |
+| `deep-light` | Darkened hues, for light skins |
+| `max-separation` | Maximum contrast, at the cost of colourblind-safety |
+
+Set your own palette with `bejeweled config --init`, either by name or per slot.
+
+bejeweled can also restyle existing stem files, including ones it did not create. `bejeweled recolor` replaces only the metadata atom in place and never touches the audio, so it is instant whatever the file size and lossless by construction.
 
 ## Metadata
 bejeweled writes the title, artist, year, key, BPM, cover art and a provenance comment into the file. Tags a source does not provide are left out rather than guessed at.
@@ -88,6 +106,9 @@ bejeweled convert track.stem.mp4 --format files
 bejeweled writes them as 32-bit float WAV into a folder beside the stem file, or the one `-o` names. Given several stem files, `-o` names the folder that holds a folder for each. The mixdown is not unpacked.
 
 Stems from an AAC or Opus stem file have already been compressed, and writing them as WAV does not undo that.
+
+## Provenance
+`bejeweled convert` does not run separation detection by default, since converted folders may be your own DAW bounces or separations. Pass `--provenance excerpt` or `--provenance full`, or set `provenance` under `[local]` in the config, to check each converted file on the four-slot stem file it writes (or on the input `.stem.mp4`) and print the verdict without changing the title marker. For newly written stem files from folders, bejeweled also stores the verdict in the `bejeweled:provenance` tag. See [Separation detection](detect.md) for what each verdict means.
 
 ## Inside the file
 The format is thinly documented, so these are findings from reading real stem files.

@@ -1,4 +1,4 @@
-"""bejeweled - split songs into stems, and author NI stem files from them."""
+"""bejeweled: a stem multi-tool for creating, combining, verifying, analysing and styling stems."""
 from importlib.metadata import PackageNotFoundError, version
 
 try:

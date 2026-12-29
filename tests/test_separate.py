@@ -439,3 +439,97 @@ def test_progress_spans_every_input(tmp_path):
     seen = []
     dm.run([str(script)], lambda done, total: seen.append(done * 100 // total), tracks=2)
     assert seen == [0, 25, 50, 50, 75, 100]
+
+
+def test_separate_batch_pipelines_and_skips_bad_files(ffmpeg, fake_audio_separator, tmp_path, monkeypatch):
+    """A batch writes every valid file, carries on past a bad one, and leaves no temp dirs."""
+    from bejeweled import jobs
+    from bejeweled.writers import ni_stem
+
+    exe, _ = fake_audio_separator
+    monkeypatch.setenv("BEJEWELED_AUDIO_SEPARATOR", exe)
+    monkeypatch.setenv("BEJEWELED_CONFIG", str(tmp_path / "config.toml"))
+
+    song_a = _render(ffmpeg, tmp_path / "Alpha.wav", 2, "stereo")
+    song_b = _render(ffmpeg, tmp_path / "Beta.wav", 2, "stereo")
+    missing = str(tmp_path / "Missing.wav")
+    out_dir = tmp_path / "out"
+
+    done, failed = [], []
+    results = jobs.separate_batch(
+        [song_a, missing, song_b], str(out_dir), {"metadata": {"find_cover": False}},
+        on_done=lambda i, n, p, w: done.append((p, w.path)),
+        on_error=lambda i, n, p, e: failed.append((p, e)),
+    )
+
+    assert len(results) == 3
+    assert len(done) == 2
+    assert [p for p, _ in failed] == [missing]
+    written_files = sorted(os.listdir(out_dir))
+    assert written_files == ["Alpha (RF).stem.mp4", "Beta (RF).stem.mp4"]
+    for name in written_files:
+        assert ni_stem.read_metadata(str(out_dir / name))["version"] == 1
+
+
+def _render_amplitudes(ffmpeg, path, amplitudes):
+    """Multichannel WAV with an explicit noise amplitude (or 0 for silence) per channel."""
+    inputs = []
+    for i, amp in enumerate(amplitudes):
+        if amp:
+            inputs += ["-f", "lavfi", "-i", f"anoisesrc=seed={i + 1}:amplitude={amp}:duration=1"]
+        else:
+            inputs += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono,atrim=duration=1"]
+    chain = "".join(f"[{i}:a]" for i in range(len(amplitudes)))
+    subprocess.run([ffmpeg, "-v", "error", "-y", *inputs,
+                    "-filter_complex", f"{chain}amerge=inputs={len(amplitudes)}",
+                    "-c:a", "pcm_f32le", str(path)], check=True)
+    return str(path)
+
+
+def test_silent_and_quiet_atmos_groups_are_pruned_without_losing_audio(ffmpeg, fake_demucs, tmp_path):
+    """Groups >28 dB below bed skip separation while faint audio is folded into bed."""
+    demucs, log = fake_demucs
+    # 9.1.6: bed=0..3, surround=4..7, wide=8..9 (silent), height=10..15 (-35 dB below bed)
+    amps = [0.3] * 8 + [0.0] * 2 + [0.005] * 6
+    render = _render_amplitudes(ffmpeg, tmp_path / "sparse.wav", amps)
+    stem_set = sep.separate(render, str(tmp_path / "work"), ffmpeg=ffmpeg, demucs=demucs,
+                            separator="demucs")
+
+    assert stem_set.extra["groups"] == ["bed", "surround"]
+    assert "9.1.6 render in 2 groups" in stem_set.source
+    # The faint height audio was folded into bed rather than discarded
+    assert _residual_db(ffmpeg, [s.path for s in stem_set.stems], stem_set.master) < -120
+    # Only two WAVs reached demucs
+    wav_args = [a for a in log.read_text().splitlines()[0].split() if a.endswith(".wav")]
+    assert len(wav_args) == 2
+
+
+def test_near_stereo_atmos_collapses_to_one_group(ffmpeg, fake_demucs, tmp_path):
+    """An Atmos render whose non-bed channels are silent/faint runs as one group."""
+    demucs, log = fake_demucs
+    amps = [0.3, 0.3, 0.0, 0.0] + [0.004] * 4 + [0.0] * 8
+    render = _render_amplitudes(ffmpeg, tmp_path / "near_stereo.wav", amps)
+    stem_set = sep.separate(render, str(tmp_path / "work"), ffmpeg=ffmpeg, demucs=demucs,
+                            separator="demucs")
+
+    assert stem_set.extra["groups"] == ["bed"]
+    assert "9.1.6 render in 1 group" in stem_set.source
+    assert stem_set.master == str(tmp_path / "work" / "Master.wav")
+    assert _residual_db(ffmpeg, [s.path for s in stem_set.stems], stem_set.master) < -120
+    wav_args = [a for a in log.read_text().splitlines()[0].split() if a.endswith(".wav")]
+    assert len(wav_args) == 1
+
+
+def test_vocals_only_uses_dedicated_vocal_model(ffmpeg, fake_audio_separator, tmp_path):
+    """Grafting only needs vocals, so roformer runs the faster vocal model."""
+    exe, log = fake_audio_separator
+    song = _render(ffmpeg, tmp_path / "song.wav", 2, "stereo")
+    stem_set = sep.separate(song, str(tmp_path / "work"), ffmpeg=ffmpeg,
+                            audio_separator=exe, vocals_only=True)
+
+    assert stem_set.names() == ["Instrumental", "Vocals"]
+    assert stem_set.source == "vocals_mel_band_roformer"
+    assert f"-m {rf.VOCALS_MODEL}" in log.read_text()
+
+
+

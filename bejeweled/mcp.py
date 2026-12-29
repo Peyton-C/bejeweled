@@ -1,7 +1,7 @@
 """bejeweled as a Model Context Protocol server, so an agent can fetch and make stems.
 
 The protocol is spoken by hand, newline-delimited JSON-RPC over stdin and stdout,
-rather than through the MCP SDK: three tools need a few dozen lines of it, and the SDK
+rather than through the MCP SDK: four tools need a few dozen lines of it, and the SDK
 would be bejeweled's largest dependency by far.
 
 MCP has no way to send a file to a server. A tool call carries JSON, so audio would
@@ -31,11 +31,14 @@ CATALOG_SECONDS = 600
 INSTRUCTIONS = (
     "bejeweled gets songs as Native Instruments stem files (.stem.mp4: drums, bass, "
     "other, vocals and the mixdown). Files are exchanged as paths on this machine. "
-    "search_festival finds songs in Fortnite Festival's catalogue, whose stems are the "
-    "real multitrack, and download_festival fetches one. separate_song splits a local "
-    "audio file into stems with a separation model, which takes minutes and is less "
-    "clean than real stems. Titles end in a marker for where the stems came from: (FN) "
-    "Festival, (RF), (HY) or (DE) a separation."
+    "search_festival finds songs in Fortnite Festival's catalogue, mostly real "
+    "multitracks with some separated or backing-split tracks, and download_festival "
+    "fetches one. separate_song splits a local audio file into stems with a separation "
+    "model, which takes minutes and is less clean than real stems. detect_provenance "
+    "checks whether a stem file, loose pair, muxed stream pair or standalone stem "
+    "carries source-separation phase signatures without modifying the input files. "
+    "Titles end in a marker for where the stems came from: (FN) Festival, (RF), (HY) "
+    "or (DE) a separation."
 )
 
 TOOLS = [
@@ -63,7 +66,8 @@ TOOLS = [
     {
         "name": "download_festival",
         "description": "Download a Festival track and write it as a stem file. Returns its "
-                       "path, title, artist, BPM and key. Takes several seconds. A track "
+                       "path, title, artist, BPM, key and (unless `provenance` is `none`) a "
+                       "provenance verdict summary. Takes several seconds. A track "
                        "already downloaded is returned as it is, unless `overwrite` is set. "
                        "The metronome count-in Festival puts on every track is removed "
                        "where it can be found; `count_in` says whether it was.",
@@ -72,6 +76,13 @@ TOOLS = [
             "properties": {
                 "id": {"type": "string", "description": "A track id from search_festival"},
                 "overwrite": {"type": "boolean"},
+                "provenance": {
+                    "type": "string",
+                    "enum": list(jobs.PROVENANCE_MODES),
+                    "description": "Check ripped stems for source separation: excerpt "
+                                   "(80s from 0:20), full (whole track) or none. Default: "
+                                   "configured value, or excerpt",
+                },
             },
             "required": ["id"],
         },
@@ -96,6 +107,59 @@ TOOLS = [
                 "overwrite": {"type": "boolean"},
             },
             "required": ["path"],
+        },
+    },
+    {
+        "name": "detect_provenance",
+        "description": "Check whether stems carry source-separation phase signatures, "
+                       "without modifying any input files. Pass one .stem.mp4 (optionally "
+                       "with reference mix(es)), one candidate audio file with reference "
+                       "mix(es), two loose stem files (optionally with reference mix(es)), "
+                       "or one muxed container with `streams`. Returns the versioned "
+                       "`pcmusic.provenance` report, or `{\"results\": [...]}` when "
+                       "multiple reference mixes are scored separately.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "description": "One .stem.mp4, one candidate stem (with `references`), "
+                                   "or two loose stem files, as paths on this machine",
+                },
+                "references": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Reference mix path(s) to score against; multiple "
+                                   "references (e.g. stereo and Atmos) are scored separately",
+                },
+                "streams": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 0},
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "uniqueItems": True,
+                    "description": "Two distinct audio stream indices in one muxed container",
+                },
+                "mix_stream": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Mix audio stream index in the same container, for `streams`",
+                },
+                "start": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Excerpt start in seconds",
+                },
+                "duration": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Excerpt length in seconds",
+                },
+            },
+            "required": ["paths"],
         },
     },
 ]
@@ -181,7 +245,8 @@ class Server:
 
     def _call(self, id_, params: dict) -> None:
         tool = {"search_festival": self._search, "download_festival": self._download,
-                "separate_song": self._separate}.get(params.get("name"))
+                "separate_song": self._separate, "detect_provenance": self._detect}.get(
+                    params.get("name"))
         if tool is None:
             self._send({"jsonrpc": "2.0", "id": id_,
                         "error": {"code": -32602, "message": f"unknown tool {params.get('name')}"}})
@@ -189,7 +254,7 @@ class Server:
         token = (params.get("_meta") or {}).get("progressToken")
         try:
             result = tool(params.get("arguments") or {}, token)
-            text, failed = json.dumps(result, ensure_ascii=False), False
+            text, failed = json.dumps(result, ensure_ascii=False, allow_nan=False), False
         except Exception as e:  # the agent can act on any of them, so none is fatal
             text, failed = str(e) or type(e).__name__, True
         if id_ in self._cancelled:
@@ -302,6 +367,10 @@ class Server:
             raise ValueError(f"no Festival track with id {args.get('id')!r}, "
                              f"find one with search_festival")
         cfg = config.load()
+        raw_prov = args.get("provenance")
+        if raw_prov is not None and not isinstance(raw_prov, str):
+            raise ValueError("provenance must be one of excerpt, full or none")
+        prov_mode = jobs.festival_provenance_mode(raw_prov, cfg)
         path = jobs.festival_output(track, self.out_dir, cfg)
         result = self._describe(track, cfg)
         with self._lock(path):
@@ -314,9 +383,20 @@ class Server:
                     f"file by its title, so this one would replace it. Move that file, "
                     f"or pass overwrite to replace it")
             written = jobs.rip_festival(track, self.out_dir, cfg, fmt="ni-stem",
-                                        progress=self._progress(token, "downloading"))
+                                        progress=self._progress(token, "downloading"),
+                                        provenance="none")
+            prov_doc = None
+            if prov_mode != "none":
+                with self._separating:
+                    prov_doc = jobs.check_festival_provenance(written.path, prov_mode, cfg)
         result.update(path=written.path,
                       count_in="removed" if written.stem_set.extra.get("countin") else "left in")
+        if prov_doc is not None:
+            result["provenance"] = {
+                "verdict": prov_doc["verdict"],
+                "reason_codes": prov_doc["reason_codes"],
+                "scope": prov_mode,
+            }
         return result
 
     def _separate(self, args: dict, token) -> dict:
@@ -337,6 +417,36 @@ class Server:
                   "album": stem_set.album, "bpm": stem_set.bpm, "key": stem_set.key, "genre": stem_set.genre,
                   "separator": stem_set.extra["separator"], "read_as": stem_set.extra["layout"]}
         return {k: v for k, v in result.items() if v is not None}
+
+    def _detect(self, args: dict, token) -> dict:
+        raw_paths = args.get("paths")
+        if not (isinstance(raw_paths, list) and all(isinstance(p, str) for p in raw_paths)):
+            raise ValueError("paths must be a list of 1 or 2 file paths")
+        raw_refs = args.get("references")
+        if raw_refs is not None and not (
+            isinstance(raw_refs, list) and all(isinstance(r, str) for r in raw_refs)
+        ):
+            raise ValueError("references must be a list of file paths")
+        raw_streams = args.get("streams")
+        if raw_streams is not None and not isinstance(raw_streams, list):
+            raise ValueError("streams must be a list of two integer stream indices")
+        raw_start = args.get("start")
+        if raw_start is not None and (isinstance(raw_start, bool)
+                                      or not isinstance(raw_start, (int, float))):
+            raise ValueError("start must be a number")
+        raw_duration = args.get("duration")
+        if raw_duration is not None and (isinstance(raw_duration, bool)
+                                         or not isinstance(raw_duration, (int, float))):
+            raise ValueError("duration must be a number")
+        cfg = config.load()
+        # Full-song detection can peak over 1.5 GB, so share the serialization lock with
+        # separation rather than letting concurrent agent calls exhaust memory.
+        with self._separating:
+            return jobs.detect_provenance(
+                raw_paths, cfg, references=raw_refs, streams=raw_streams,
+                mix_stream=args.get("mix_stream"), start=raw_start,
+                duration=raw_duration,
+            )
 
 
 def serve(out_dir: str | None = None) -> int:

@@ -102,6 +102,7 @@ def test_festival_rip_options(parser):
         "festival", "rip", "Kill Bill", "-o", "/tmp/x",
         "--keys", "/k/keys.bin", "--palette", "vivid-dark",
         "--suffix", "(FN)", "--keep-countin", "--no-cover",
+        "--provenance", "full",
     ])
     assert args.out == "/tmp/x"
     assert args.keys == "/k/keys.bin"
@@ -109,6 +110,10 @@ def test_festival_rip_options(parser):
     assert args.suffix == "(FN)"
     assert args.keep_countin
     assert args.no_cover
+    assert args.provenance == "full"
+    assert parser.parse_args(["festival", "rip", "Kill Bill"]).provenance is None
+    with pytest.raises(SystemExit):
+        parser.parse_args(["festival", "rip", "Kill Bill", "--provenance", "invalid"])
 
 
 def test_convert_takes_stem_files_and_an_engine_library(parser):

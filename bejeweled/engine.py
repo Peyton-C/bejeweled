@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 from . import config
 from . import ffmpeg as ff
-from .stems import StemSet
+from pcmusic.stems import StemSet
 
 # The only schema bejeweled has seen, 3.0.2. A new major version may have changed what
 # a Track row means, and a wrong row is worse than a refusal.

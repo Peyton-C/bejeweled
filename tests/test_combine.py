@@ -4,10 +4,11 @@ import os
 import numpy as np
 import pytest
 
+from pcmusic.stems import Stem, StemSet
+
 from bejeweled import ffmpeg as ff
 from bejeweled import jobs
 from bejeweled.sources import combine
-from bejeweled.stems import Stem, StemSet
 
 RATE = 44100
 SECONDS = 40
@@ -84,7 +85,7 @@ def test_a_version_at_another_speed_is_refused(clean):
 # ------------------------------------------------------------------------- windows
 
 def _aligned(clean, donor):
-    return combine._shifted(donor, OFFSET, len(clean))
+    return combine.place(donor, OFFSET, len(clean))
 
 
 def test_only_the_swapped_word_is_a_window(clean, donor):
@@ -264,6 +265,24 @@ def test_nothing_is_written_when_nothing_differs(stem_files, monkeypatch, tmp_pa
     with pytest.raises(ValueError, match="nothing to graft"):
         jobs.graft_file(stem_files["folder"], stem_files["donor"], str(out), {})
     assert not out.exists() or os.listdir(out) == []
+
+
+def test_graft_job_asks_for_vocals_only(stem_files, monkeypatch, tmp_path):
+    from bejeweled.sources import separate
+
+    seen = []
+
+    def fake(path, work_dir, **kwargs):
+        seen.append(kwargs)
+        os.makedirs(work_dir, exist_ok=True)
+        vocals = os.path.join(work_dir, "Vocals.wav")
+        with open(stem_files["donor"], "rb") as src, open(vocals, "wb") as dst:
+            dst.write(src.read())
+        return StemSet(title="mix", stems=[Stem("Vocals", vocals)], source="vocals_mel_band_roformer")
+
+    monkeypatch.setattr(separate, "separate", fake)
+    jobs.graft_file(stem_files["folder"], stem_files["donor"], str(tmp_path / "out"), {})
+    assert len(seen) == 1 and seen[0].get("vocals_only") is True
 
 
 # ------------------------------------------------------------------------ assemble

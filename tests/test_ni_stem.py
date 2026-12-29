@@ -8,7 +8,7 @@ import pytest
 
 from bejeweled import ffmpeg as ff
 from bejeweled import palette as pal
-from bejeweled.stems import NI_SLOTS, Stem, StemSet
+from pcmusic.stems import NI_SLOTS, Stem, StemSet
 from bejeweled.writers import ni_stem
 
 
@@ -169,10 +169,10 @@ def test_stem_atom_still_readable_after_itunes_tags(tmp_path, stem_set):
 
 def test_source_description_records_tool_and_origin():
     s = StemSet(title="T", stems=[], source="Fortnite Festival")
-    assert s.describe_source("0.1.0") == "bejeweled 0.1.0 | source: Fortnite Festival"
+    assert s.describe_source("bejeweled 0.1.0") == "bejeweled 0.1.0 | source: Fortnite Festival"
 
     bare = StemSet(title="T", stems=[])
-    assert bare.describe_source("0.1.0") == "bejeweled 0.1.0"
+    assert bare.describe_source("bejeweled 0.1.0") == "bejeweled 0.1.0"
 
 
 def _audio_bytes(path):
@@ -209,3 +209,26 @@ def test_slots_can_be_named(stem_set, tmp_path):
 
     with pytest.raises(ValueError, match="4 slots"):
         ni_stem.write(stem_set, out, names=("Drums", "Music", "Vocals"))
+
+
+def test_parallel_and_serial_writes_match_audio_and_metadata(stem_set, tmp_path):
+    """Parallel per-track encoding produces the same stem file as single-process muxing."""
+    par = str(tmp_path / "par.stem.mp4")
+    ser = str(tmp_path / "ser.stem.mp4")
+    ni_stem.write(stem_set, par, parallel=True)
+    ni_stem.write(stem_set, ser, parallel=False)
+
+    assert ni_stem.read_metadata(par) == ni_stem.read_metadata(ser)
+    assert _audio_bytes(par) == _audio_bytes(ser)
+    for path in (par, ser):
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=index,codec_type:stream_disposition=default",
+             "-of", "json", path],
+            capture_output=True, text=True, check=True,
+        )
+        audio = [s for s in json.loads(probe.stdout)["streams"] if s["codec_type"] == "audio"]
+        assert len(audio) == 5
+        assert audio[0]["disposition"]["default"] == 1
+        assert all(s["disposition"]["default"] == 0 for s in audio[1:])
+

@@ -51,6 +51,8 @@ backgrounds = ["#1E1E1E"]
 [metadata]
 # Record which tool and which source produced the file, in the comment field.
 write_comment = true
+# Store provenance verdicts in a bejeweled MP4 tag when a check runs on a written file.
+write_provenance = true
 # Look up cover art on iTunes, then Deezer, for a song that arrives without any.
 find_cover = true
 
@@ -82,6 +84,42 @@ mark_titles = true
 # helped it, AC for an acapella and IN for an instrumental: (RF IN), (RF AC IN).
 mark_titles = true
 
+# Check input stems, instrumentals and acapellas for source-separation signatures
+# before separating: "excerpt" (80 seconds from 0:20), "full" (whole track), or "none".
+provenance = "excerpt"
+
+[local]
+# Check folders of stems and stem files passed to `bejeweled convert` for
+# source-separation signatures: "none" (default), "excerpt" (80 seconds from 0:20),
+# or "full" (whole track).
+provenance = "none"
+
+[analyze]
+# Give every stem file bejeweled writes a beat grid and section cues, as
+# `bejeweled analyze` does. Needs bejeweled installed with the grid extra.
+on_write = false
+
+# Beat This's and allin1's device: cpu, cuda or mps.
+# device = "cpu"
+
+# allin1 model for section cues from the audio when a stem file has no matching
+# lyrics: "harmonix-all" (8-fold ensemble) or "harmonix-fold0".."harmonix-fold7".
+# structure_model = "harmonix-all"
+
+[lyrics]
+# Where OutOfTheWoods saves Apple Music lyrics, for section cues. A song's lyrics are
+# found by its artist and title.
+# folder = "~/Music/Lyrics"
+
+[mixxx]
+# Also write grids and cues into Mixxx's library when analysing, for tracks already
+# in it. Quit Mixxx first.
+write = false
+
+# mixxxdb.sqlite, or the folder holding it. Left unset, bejeweled looks where Mixxx
+# keeps it.
+# library = "~/Library/Containers/org.mixxx.mixxx/Data/Library/Application Support/Mixxx"
+
 [engine]
 # The folder named Engine Library, for format = "engine". Quit Engine DJ before
 # writing to it.
@@ -106,6 +144,10 @@ cover_art = true
 # Remove the metronome count-in that opens every Festival track. Detection is
 # conservative: a track it cannot read confidently is left untouched.
 trim_countin = true
+
+# Check downloaded Festival stems for source-separation signatures after ripping:
+# "excerpt" (80 seconds from 0:20), "full" (whole track), or "none".
+provenance = "excerpt"
 '''
 
 

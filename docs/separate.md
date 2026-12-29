@@ -10,7 +10,7 @@ bejeweled separate ~/Music/Atmos/                   # every song in a folder
 bejeweled separate ~/Music/Atmos/*.wav
 ```
 
-A folder is read one level deep. In a batch a file that fails is reported and skipped, and the failures are listed again at the end.
+A folder is read one level deep. In a batch, bejeweled keeps the RoFormer model loaded across tracks and encodes finished tracks in the background while the next one separates. A file that fails is reported and skipped, and the failures are listed again at the end.
 
 ## Separators
 | Separator | What runs | Needs |
@@ -32,7 +32,7 @@ Choose with `--separator`, or `separator` under `[separate]` in the config.
 Neither separator is installed with bejeweled, because each brings several gigabytes of PyTorch with it. Install what your separator needs, and point `BEJEWELED_AUDIO_SEPARATOR` or `BEJEWELED_DEMUCS` at it if it is not on your `PATH`.
 
 ```sh
-uv tool install --python 3.13 "audio-separator[cpu]==0.47.0" --with audioread
+uv tool install --python 3.13 "audio-separator[cpu]==0.49.2" --with audioread
 uv tool install demucs --with soundfile
 ```
 
@@ -43,7 +43,7 @@ bejeweled downloads the models the first time they are needed, 700 MB for roform
 On Linux with an AMD GPU, install both against PyTorch's ROCm build instead, using the index URL the PyTorch install selector gives for your ROCm version. ROCm presents itself as `cuda`, so both pick the GPU without being told. bejeweled runs them with `MIOPEN_FIND_MODE=FAST` and `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, which make ROCm start and separate noticeably faster, unless you have set either yourself.
 
 ```sh
-uv tool install --python 3.13 "audio-separator[cpu]==0.47.0" --with audioread --index https://download.pytorch.org/whl/rocm7.1
+uv tool install --python 3.13 "audio-separator[cpu]==0.49.2" --with audioread --index https://download.pytorch.org/whl/rocm7.1
 uv tool install demucs --with soundfile --index https://download.pytorch.org/whl/rocm7.1
 ```
 
@@ -74,7 +74,7 @@ A multichannel file is not simply folded to stereo and separated. bejeweled fold
 | Wide | Lw, Rw |
 | Height | every top channel |
 
-This works because a mixer who puts pads, synths and backing vocals in the surrounds and heights has already pulled them apart from what stays in the bed. The result has noticeably less bleed on Other and Vocals than separating the stereo fold. Drums and bass barely change, since they sit in the bed in almost every mix.
+This works because a mixer who puts pads, synths and backing vocals in the surrounds and heights has already pulled them apart from what stays in the bed. The result has noticeably less bleed on Other and Vocals than separating the stereo fold. Drums and bass barely change, since they sit in the bed in almost every mix. Groups that are silent or far quieter than the bed are folded into the bed rather than separated on their own, so a near-stereo Atmos mix runs in fewer groups, and silent passages in RoFormer skip GPU work.
 
 The groups always sum to exactly the stereo fold, so the mixdown in the stem file is the same whichever way it was separated. The fold keeps L and R as they are, sends C and LFE to both sides at -3 dB, and every other channel to its own side at -3 dB.
 
@@ -90,7 +90,7 @@ A file that declares its channel layout, as most 5.1 album rips do, is read by i
 
 `5.1.2` is also accepted with `--layout`. A file declaring a layout bejeweled cannot group, such as hexagonal, is refused rather than guessed at.
 
-Expect a 16 channel render to take four times as long as its stereo master, and a few gigabytes of scratch space beside the output while it runs.
+Expect a full 16 channel render to take up to four times as long as its stereo master, and a few gigabytes of scratch space beside the output while it runs.
 
 ## Title marker
 The song is yours but the stems are a separation, so bejeweled marks the title to keep them from passing for real stems of the same song. Two separators give audibly different stems of the same song, and stems cut from a render differ from stems cut from the stereo master, so the marker says both.
