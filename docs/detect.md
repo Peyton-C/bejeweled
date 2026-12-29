@@ -48,6 +48,8 @@ Repeat `--reference` to score the same candidate against more than one mix, such
 | `--json` | Print the versioned `pcmusic.provenance` JSON report instead of the text summary |
 | `--write` | Store the provenance summary in the MP4 file's `bejeweled:provenance` tag (off by default, single MP4 with at most one reference) |
 
+`bejeweled detect` analyses the whole track unless you pass `--start` or `--duration`. Partial fakes and backing-only splits in folded multitracks can look `inconclusive` on an 80-second excerpt if only one pair of stems overlaps in that window, so run a full-track check, or pass `--provenance full` to `convert` or `festival rip`, when auditing a pack you expect to be real.
+
 ## Stored metadata
 When `festival rip`, `combine`, or `convert` (from a folder) writes a `.stem.mp4` with provenance checking enabled, bejeweled stores a compact JSON summary in the file's `bejeweled:provenance` MP4 freeform tag, recording the verdict, reason codes, scope, whether the stems or the inputs were checked, and the bejeweled, pcmusic and estimator versions. Pass `--write` to `bejeweled detect` to write the same tag to an existing MP4 file, set `write_provenance = false` under `[metadata]` in the config to disable writing it, and run `bejeweled info` to view it.
 

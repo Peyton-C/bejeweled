@@ -53,7 +53,7 @@ bejeweled festival rip "Kill Bill" --format engine  # also into an Engine DJ lib
 bejeweled festival rip "Kill Bill" --no-suffix      # drop the title marker
 ```
 
-`bejeweled detect` checks whether a stem file, standalone stem, loose pair or muxed container carries the shared-phase signature left by source separation, and flags localized separated stretches such as grafts or separated samples. `festival rip` and `combine` run an excerpt check automatically and store the verdict in the file's `bejeweled:provenance` tag, while `convert` opts in with `--provenance`. See [Separation detection](docs/detect.md).
+`bejeweled detect` checks whether a stem file, standalone stem, loose pair or muxed container carries the shared-phase signature left by source separation, and flags localized separated stretches such as grafts or separated samples. In practice it catches not only full splits but partial fakes folded down from larger multitrack packs, including a 4-stem fold of a 24-stem pack whose vocals were genuine studio stems while a few backing tracks had been separated from the instrumental. `festival rip` and `combine` run an excerpt check automatically and store the verdict in the file's `bejeweled:provenance` tag, while `convert` opts in with `--provenance`. See [Separation detection](docs/detect.md).
 
 `bejeweled mcp` runs it as an MCP server, so an agent can search Festival, download tracks, separate songs and check stem provenance. See [MCP server](docs/mcp.md).
 
