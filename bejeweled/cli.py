@@ -50,7 +50,10 @@ def _add_separator_options(parser):
     parser.add_argument("--separator", choices=SEPARATORS,
                         help=f"what separates (default: {DEFAULT_SEPARATOR})")
     parser.add_argument("--quality", choices=fission.QUALITIES,
-                        help="Stem Fission quality (default: medium for Small, highest for Large)")
+                        help="Stem Fission quality, fast is Small only "
+                             "(default: medium for Small, highest for Large)")
+    parser.add_argument("--mixture-consistency", action=argparse.BooleanOptionalAction, default=None,
+                        help="share the mix residual equally between Stem Fission Small stems")
     parser.add_argument("--model", help="demucs model, for demucs and the hybrid")
     parser.add_argument("--device", help="Stem Fission or demucs device, ROCm counts as cuda")
 
@@ -451,6 +454,7 @@ def _separate(args) -> int:
     jobs.separate_batch(
         files, args.out, cfg, separator=args.separator, layout=args.layout,
         model=args.model, device=args.device, quality=args.quality,
+        mixture_consistency=args.mixture_consistency,
         suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key,
@@ -489,6 +493,7 @@ def _separate_one(path, args, cfg) -> int:
     written = jobs.separate_file(
         path, args.out, cfg, separator=args.separator, layout=args.layout,
         model=args.model, device=args.device, quality=args.quality,
+        mixture_consistency=args.mixture_consistency,
         suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
@@ -518,6 +523,7 @@ def _graft(args) -> int:
     written = jobs.graft_file(
         args.stems, args.mix, args.out, cfg, title=args.title, separator=args.separator,
         model=args.model, device=args.device, quality=args.quality,
+        mixture_consistency=args.mixture_consistency,
         suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
@@ -543,6 +549,7 @@ def _extend(args) -> int:
     written = jobs.extend_file(
         args.stems, args.mix, args.out, cfg, title=args.title, separator=args.separator,
         model=args.model, device=args.device, quality=args.quality,
+        mixture_consistency=args.mixture_consistency,
         suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=_stages(),
@@ -571,6 +578,7 @@ def _assemble(args) -> int:
     written = jobs.assemble_file(
         args.out, cfg, mix=args.mix, instrumental=args.instrumental, acapella=args.acapella,
         title=args.title, separator=args.separator, model=args.model, device=args.device, quality=args.quality,
+        mixture_consistency=args.mixture_consistency,
         suffix=args.suffix, no_suffix=args.no_suffix, fmt=args.format, codec=args.codec,
         palette=args.palette, engine_library=args.engine_library,
         engine_key=args.engine_key, progress=_stages(), analyze=args.analyze,

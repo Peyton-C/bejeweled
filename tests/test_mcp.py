@@ -214,3 +214,21 @@ def test_fission_quality_and_reuse(talk, tmp_path, fake_fission):
     message, failed = result(talk(call("separate_song", dict(args, quality="high"))))
     assert failed and "overwrite" in message
     assert len(fake_fission.read_text().splitlines()) == 1
+
+
+def test_fast_mixture_reuse(talk, tmp_path, fake_fission):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg not available")
+    path = str(tmp_path / "Song.wav")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                    "-ac", "2", path], check=True)
+    args = dict(path=path, separator="fission-small", quality="fast", mixture_consistency=True)
+    output, failed = result(talk(call("separate_song", args)))
+    assert not failed, output
+    assert output["quality"] == "fast" and output["mixture_consistency"]
+    assert result(talk(call("separate_song", args)))[0]["already_separated"]
+    message, failed = result(talk(call("separate_song", dict(args, mixture_consistency=False))))
+    assert failed and "overwrite" in message

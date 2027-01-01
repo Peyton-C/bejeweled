@@ -6,6 +6,7 @@ bejeweled separate "Song.flac"
 bejeweled separate "Song.flac" --format files
 bejeweled separate "Song (Atmos).wav" --layout 7.1.4
 bejeweled separate "Song.flac" --separator fission-small
+bejeweled separate "Song.flac" --separator fission-small --quality fast --mixture-consistency
 bejeweled separate "Song.flac" --separator fission-large --quality highest
 bejeweled separate "Song.flac" --separator demucs
 bejeweled separate ~/Music/Atmos/                   # every song in a folder
@@ -30,9 +31,14 @@ Small estimates all four stems together, so their sum can differ from the mix. L
 
 | `--quality` | Chunks per sample | Small | Large |
 | --- | --- | --- | --- |
+| `fast` | 1 except at joins | 250 ms crossfade | Unavailable |
 | `medium` | 2 | Default | One pass |
 | `high` | 2 | Same as medium | Three passes |
 | `highest` | 4 | More overlap | Three passes, default |
+
+`fast` runs Small with less overlap. Use `medium` if you hear changes at the joins.
+
+Pass `--mixture-consistency` to share the difference between the mix and Small’s four stems equally. They then sum to the input within rounding error, but you may hear more bleed in quiet stems. Lossy encoding can change the sum again. Pass `--no-mixture-consistency` to override the config.
 
 Install [Stem Fission](https://github.com/facebookresearch/stem-fission) separately. If you already have it, point `BEJEWELED_FISSION_PYTHON` at its Python interpreter.
 
@@ -42,7 +48,7 @@ uv tool install --python 3.13 git+https://github.com/facebookresearch/stem-fissi
 
 Stem Fission downloads missing [weights](https://huggingface.co/facebook/stem-fission) on first use into PyTorch's cache, normally `~/.cache/torch/hub/checkpoints`. Point `BEJEWELED_FISSION_WEIGHTS` at a folder of checkpoints to reuse them. Meta releases the code and weights under the MIT licence.
 
-Stem Fission uses CUDA or ROCm when available, otherwise the CPU. Install torch and torchaudio for your GPU together in the same environment. Pass `--device cpu` to run on the CPU.
+Stem Fission uses CUDA or ROCm when available, otherwise the CPU. Install torch and torchaudio for your GPU together in the same environment. Pass `--device cpu` to run on the CPU. On ROCm, bejeweled uses Triton to speed up Small when available.
 
 ## RoFormer and demucs
 Install what your separator needs, and point `BEJEWELED_AUDIO_SEPARATOR` or `BEJEWELED_DEMUCS` at it if it is not on your `PATH`.
@@ -72,6 +78,7 @@ roformer gives six stems, and guitar and piano are folded into Other in a stem f
 | --- | --- | --- |
 | `--separator` | `separator` | `roformer` |
 | `--quality` | `quality` | `medium` for Small, `highest` for Large |
+| `--mixture-consistency` | `mixture_consistency` | Off, Small only |
 | `--model` | `model` | `htdemucs` for demucs, `htdemucs_ft` for hybrid |
 | `--device` | `device` | Automatic, demucs uses `mps` on Apple Silicon |
 

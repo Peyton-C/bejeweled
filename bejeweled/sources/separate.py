@@ -260,10 +260,11 @@ def _extract_cover(ffmpeg: str, path: str, info: dict, out_dir: str) -> str | No
 # ------------------------------------------------------------------------ separate
 
 def open_session(stack, separator, *, quality=None, device=None, ffmpeg=None,
-                 vocals_only=False, batch=False):
+                 vocals_only=False, batch=False, mixture_consistency=False):
     """Keep the model warm across files, assembly parts or extension stretches."""
     if separator in fission.MODELS:
-        return stack.enter_context(fission.Session(separator, quality, device, vocals_only))
+        return stack.enter_context(fission.Session(
+            separator, quality, device, vocals_only, mixture_consistency=mixture_consistency))
     if separator in ("roformer", "hybrid"):
         model = rf.VOCALS_MODEL if vocals_only or separator == "hybrid" else rf.STEMS_MODEL
         owned = (rf.Session(rf.find_audio_separator(), model, ffmpeg=ffmpeg) if batch
@@ -278,7 +279,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
              device: str | None = None, progress=None, ffmpeg: str | None = None,
              demucs: str | None = None, audio_separator: str | None = None,
              session: Session | None = None, vocals_only: bool = False,
-             quality: str | None = None) -> StemSet:
+             quality: str | None = None, mixture_consistency: bool = False) -> StemSet:
     """Separate one mixed file into a StemSet, with the stems written to `work_dir`.
 
     `model` is the demucs model, used by demucs and by the second half of the hybrid,
@@ -301,6 +302,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         audio_separator = rf.find_audio_separator(audio_separator)
 
     quality = fission.resolve_quality(separator, quality)
+    mixture_consistency = fission.resolve_consistency(separator, mixture_consistency)
     info = ff.probe(ffmpeg, path)
     stream = _audio_stream(info)
     tags = read_tags(info)
@@ -324,7 +326,8 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         separated = _run_separator(separator, list(submixes.values()),
                                    os.path.join(scratch, "sep"), model, device, progress,
                                    ffmpeg, demucs, audio_separator, session=session,
-                                   vocals_only=vocals_only, quality=quality)
+                                   vocals_only=vocals_only, quality=quality,
+                                   mixture_consistency=mixture_consistency)
 
         active_groups = list(submixes)
         stem_names = list(separated[submixes[active_groups[0]]])
@@ -365,7 +368,11 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     extra = {"layout": layout, "groups": active_groups, "separator": separator}
     if separator in fission.MODELS:
         extra["quality"] = session.quality if session is not None else quality
-        source = fission.description(separator, extra["quality"])
+        if separator == "fission-small":
+            if session is not None:
+                mixture_consistency = session.mixture_consistency
+            extra["mixture_consistency"] = mixture_consistency
+        source = fission.description(separator, extra["quality"], mixture_consistency)
     elif separator == "roformer":
         source = _model_name(rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL)
     elif separator == "hybrid":
@@ -499,7 +506,8 @@ def _prune_submixes(ffmpeg: str, submixes: dict[str, str], mix_dir: str) -> dict
 
 def _run_separator(separator, inputs, out_dir, model, device, progress,
                    ffmpeg, demucs, audio_separator, session: Session | None = None,
-                   vocals_only: bool = False, quality=None) -> dict[str, dict[str, list[str]]]:
+                   vocals_only: bool = False, quality=None, mixture_consistency=False
+                   ) -> dict[str, dict[str, list[str]]]:
     """{input: {stem name: [paths that sum to that stem]}} from one separator."""
     if separator != "hybrid" or vocals_only:
         if separator == "demucs":
@@ -507,7 +515,8 @@ def _run_separator(separator, inputs, out_dir, model, device, progress,
         elif session is not None:
             found = session.separate(inputs, out_dir, progress)
         elif separator in fission.MODELS:
-            with fission.Session(separator, quality, device, vocals_only) as owned:
+            with fission.Session(separator, quality, device, vocals_only,
+                                 mixture_consistency=mixture_consistency) as owned:
                 found = owned.separate(inputs, out_dir, progress)
         else:
             rf_model = rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL

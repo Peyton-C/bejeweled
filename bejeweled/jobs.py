@@ -1137,7 +1137,8 @@ def _separator(separator: str | None, cfg: dict) -> str:
 
 
 def separation_options(cfg: dict, separator: str | None = None, quality: str | None = None,
-                       device: str | None = None) -> tuple[str, str | None, str | None]:
+                       device: str | None = None, mixture_consistency: bool | None = None
+                       ) -> tuple[str, str | None, str | None, bool]:
     """Resolve the same options for every job and for MCP's existing-file check."""
     from . import demucs as dm
 
@@ -1147,7 +1148,12 @@ def separation_options(cfg: dict, separator: str | None = None, quality: str | N
         device = device or dm.default_device()
     if quality is None and separator in fission.MODELS:
         quality = cfg.get("separate", {}).get("quality")
-    return separator, fission.resolve_quality(separator, quality), device
+        if quality == "fast" and separator != "fission-small":
+            quality = None
+    if mixture_consistency is None and separator == "fission-small":
+        mixture_consistency = cfg.get("separate", {}).get("mixture_consistency")
+    return (separator, fission.resolve_quality(separator, quality), device,
+            fission.resolve_consistency(separator, mixture_consistency))
 
 
 def _separate_suffix(cfg: dict, layout: str, separator: str, suffix: str | None,
@@ -1258,6 +1264,7 @@ def _finish_separate(path: str, out_dir: str, work: str, is_temp: bool, stem_set
 
 def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None = None,
                   quality: str | None = None, layout: str | None = None, model: str | None = None,
+                  mixture_consistency: bool | None = None,
                   device: str | None = None, suffix: str | None = None,
                   no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                   palette: str | None = None, engine_library: str | None = None,
@@ -1270,10 +1277,12 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
     fmt = _format(fmt, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     out_dir = os.path.abspath(out_dir)
-    separator, quality, device = separation_options(cfg, separator, quality, device)
+    separator, quality, device, mixture_consistency = separation_options(
+        cfg, separator, quality, device, mixture_consistency)
     with ExitStack() as stack:
         if session is None:
-            session = separate.open_session(stack, separator, quality=quality, device=device)
+            session = separate.open_session(stack, separator, quality=quality, device=device,
+                                            mixture_consistency=mixture_consistency)
         stem_set, work, is_temp = _separate_stage(
             path, out_dir, cfg, separator=separator, fmt=fmt, layout=layout, model=model,
             device=device, suffix=suffix, no_suffix=no_suffix, progress=progress,
@@ -1287,6 +1296,7 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
 
 def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
                    separator: str | None = None, quality: str | None = None, layout: str | None = None,
+                   mixture_consistency: bool | None = None,
                    model: str | None = None, device: str | None = None,
                    suffix: str | None = None, no_suffix: bool = False,
                    fmt: str | None = None, codec: str | None = None,
@@ -1309,7 +1319,8 @@ def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
     fmt = _format(fmt, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     out_dir = os.path.abspath(out_dir)
-    separator, quality, device = separation_options(cfg, separator, quality, device)
+    separator, quality, device, mixture_consistency = separation_options(
+        cfg, separator, quality, device, mixture_consistency)
 
     # Resolve tools upfront so a missing binary fails before starting the batch
     ffmpeg = ff.find_ffmpeg()
@@ -1328,7 +1339,7 @@ def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
 
     with ExitStack() as stack:
         session = separate.open_session(stack, separator, quality=quality, device=device,
-                                        ffmpeg=ffmpeg, batch=True)
+                                        mixture_consistency=mixture_consistency, ffmpeg=ffmpeg, batch=True)
 
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=encode_workers)) if overlap_encode else None
         futures = []
@@ -1391,6 +1402,7 @@ def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
 
 def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | None = None,
                separator: str | None = None, quality: str | None = None, model: str | None = None,
+               mixture_consistency: bool | None = None,
                device: str | None = None, suffix: str | None = None,
                no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                palette: str | None = None, engine_library: str | None = None,
@@ -1411,7 +1423,8 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
     prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
-    separator, quality, device = separation_options(cfg, separator, quality, device)
+    separator, quality, device, mixture_consistency = separation_options(
+        cfg, separator, quality, device, mixture_consistency)
     out_dir = os.path.abspath(out_dir)
     if not os.path.isfile(mix):
         raise FileNotFoundError(f"no such file: {mix}")
@@ -1458,6 +1471,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
             active_session = session
             if active_session is None:
                 active_session = separate.open_session(stack, separator, quality=quality,
+                                                       mixture_consistency=mixture_consistency,
                                                        device=device, ffmpeg=ffmpeg, vocals_only=True)
             sep_kwargs = dict(
                 separator=separator,
@@ -1526,6 +1540,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
 
 def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | None = None,
                 separator: str | None = None, quality: str | None = None, model: str | None = None,
+                mixture_consistency: bool | None = None,
                 device: str | None = None, suffix: str | None = None,
                 no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                 palette: str | None = None, engine_library: str | None = None,
@@ -1547,7 +1562,8 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
     prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
-    separator, quality, device = separation_options(cfg, separator, quality, device)
+    separator, quality, device, mixture_consistency = separation_options(
+        cfg, separator, quality, device, mixture_consistency)
     out_dir = os.path.abspath(out_dir)
     if not os.path.isfile(mix):
         raise FileNotFoundError(f"no such file: {mix}")
@@ -1584,7 +1600,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
 
         stem_set = combine.extend(
             given, mix, work, separator=separator, quality=quality,
-            model=model or sep_cfg.get("model"),
+            mixture_consistency=mixture_consistency, model=model or sep_cfg.get("model"),
             device=device,
             progress=progress, ffmpeg=ffmpeg, session=session,
         )
@@ -1633,6 +1649,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
 def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
                   instrumental: str | None = None, acapella: str | None = None,
                   title: str | None = None, separator: str | None = None, quality: str | None = None,
+                  mixture_consistency: bool | None = None,
                   model: str | None = None, device: str | None = None,
                   suffix: str | None = None, no_suffix: bool = False,
                   fmt: str | None = None, codec: str | None = None,
@@ -1650,7 +1667,8 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
     prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
-    separator, quality, device = separation_options(cfg, separator, quality, device)
+    separator, quality, device, mixture_consistency = separation_options(
+        cfg, separator, quality, device, mixture_consistency)
     out_dir = os.path.abspath(out_dir)
     given = combine.given_parts(mix, instrumental, acapella)
     base = os.path.splitext(os.path.basename(next(iter(given.values()))))[0]
@@ -1666,7 +1684,7 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
 
     stem_set = combine.assemble(
         work, **given, separator=separator, quality=quality,
-        model=model or sep_cfg.get("model"),
+        mixture_consistency=mixture_consistency, model=model or sep_cfg.get("model"),
         device=device,
         progress=progress,
         on_aligned=_check_aligned if prov_mode != "none" else None,

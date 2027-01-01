@@ -769,3 +769,13 @@ def test_fission_assembly(parts, fake_fission, tmp_path, helpers, marker):
                                  fmt="files")
     assert written.stem_set.title.endswith(marker)
     assert json.loads(fake_fission.read_text())["quality"] == "high"
+
+
+def test_small_graft_corrects_before_selecting_vocals(stem_files, fake_fission, tmp_path):
+    import json
+
+    written = jobs.graft_file(stem_files["folder"], stem_files["donor"], str(tmp_path / "out"),
+                              {}, separator="fission-small", quality="fast", mixture_consistency=True,
+                              fmt="files", provenance="none")
+    assert written.stem_set.title.endswith("(+SFS)")
+    assert json.loads(fake_fission.read_text())["stems"] is None

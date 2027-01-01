@@ -12,7 +12,7 @@ from . import demucs as dm
 from ._worker import worker_python
 
 MODELS = {"fission-small": "v1-Small", "fission-large": "v1-Large"}
-QUALITIES = ("medium", "high", "highest")
+QUALITIES = ("fast", "medium", "high", "highest")
 DEFAULTS = {"fission-small": "medium", "fission-large": "highest"}
 
 
@@ -23,13 +23,24 @@ def resolve_quality(separator: str, quality: str | None = None) -> str | None:
         return None
     if quality is None:
         return DEFAULTS[separator]
+    if quality == "fast" and separator != "fission-small":
+        raise ValueError("fast quality applies only to Stem Fission Small")
     if quality not in QUALITIES:
         raise ValueError(f"unknown Stem Fission quality {quality!r}, expected {', '.join(QUALITIES)}")
     return quality
 
 
-def description(separator: str, quality: str) -> str:
-    return f"Stem Fission {MODELS[separator]} ({quality})"
+def resolve_consistency(separator: str, value: bool | None) -> bool:
+    if value is not None and not isinstance(value, bool):
+        raise ValueError("mixture_consistency must be a boolean")
+    if value and separator != "fission-small":
+        raise ValueError("mixture consistency applies only to Stem Fission Small")
+    return bool(value)
+
+
+def description(separator: str, quality: str, mixture_consistency: bool = False) -> str:
+    setting = ", mixture consistency" if mixture_consistency else ""
+    return f"Stem Fission {MODELS[separator]} ({quality}{setting})"
 
 
 def _python() -> str:
@@ -56,11 +67,14 @@ class Session:
     """One lazily loaded model per job, including all groups and batch items."""
 
     def __init__(self, separator: str, quality: str | None = None,
-                 device: str | None = None, vocals_only: bool = False):
+                 device: str | None = None, vocals_only: bool = False,
+                 mixture_consistency: bool = False):
         self.quality = resolve_quality(separator, quality)
+        self.mixture_consistency = resolve_consistency(separator, mixture_consistency)
+        self.vocals_only = vocals_only
         weights = os.environ.get("BEJEWELED_FISSION_WEIGHTS")
         self.options = dict(model=MODELS[separator], quality=self.quality, device=device,
-                            stems=["vocals"] if vocals_only else None,
+                            stems=["vocals"] if vocals_only and not mixture_consistency else None,
                             weights_dir=os.path.expanduser(weights) if weights else None)
         self.proc: subprocess.Popen | None = None
 
@@ -115,7 +129,10 @@ class Session:
                 raise
         found = {}
         for i, path in enumerate(inputs):
-            found[path] = self._request(dict(path=path, out=os.path.join(out_dir, str(i))))
+            found[path] = self._request(dict(
+                path=path, out=os.path.join(out_dir, str(i)),
+                mixture_consistency=self.mixture_consistency, vocals_only=self.vocals_only,
+            ))
             if progress:
                 progress(i + 1, len(inputs))
         return found

@@ -68,16 +68,19 @@ With a mix, bejeweled lines each part up to it and matches its level itself, and
 Every part must be stereo. A part that is not the same edit as the mix, a radio edit's instrumental against the album version, is refused or leaves the difference in the stems.
 
 ## Options
-`--separator`, `--quality`, `--model` and `--device` apply to every action.
+`--separator`, `--quality`, `--mixture-consistency`, `--model` and `--device` apply to every action.
 
 | Option | Config | Default |
 | --- | --- | --- |
 | `--title` | | graft: the explicit file's title tag, or the stems' title. extend: the other version's title tag, or its file name. assemble: the title tag of the mix, or of the instrumental |
 | `--separator` | `separator` under `[separate]` | `roformer` |
 | `--quality` | `quality` under `[separate]` | `medium` for Stem Fission Small, `highest` for Large |
+| `--mixture-consistency` | `mixture_consistency` under `[separate]` | Off, Stem Fission Small only |
 | `--model` | `model` under `[separate]` | as for `separate` |
 | `--device` | `device` under `[separate]` | as for `separate` |
 | `--provenance` | `provenance` under `[combine]` | `excerpt` |
+
+With Stem Fission Small, `--quality fast` shortens the crossfades. `--mixture-consistency` shares the residual between the four estimates before bejeweled takes the parts it needs. It leaves the supplied stems alone.
 
 Pass `--title` to a graft when the two versions are named differently, as a clean edit often is. Artist, BPM, key and cover art come from the clean stems. An assembly takes them from the mix, or from the instrumental when there is no mix, and drops a trailing `(Instrumental)` or `(Acapella)` from the title. The separators and what they need are covered in [Separation](separate.md).
 

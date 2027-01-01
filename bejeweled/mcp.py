@@ -101,7 +101,9 @@ TOOLS = [
                 "separator": {"type": "string", "enum": list(SEPARATORS),
                               "description": "roformer separates guitar and piano, Stem Fission gives four stems"},
                 "quality": {"type": "string", "enum": list(fission.QUALITIES),
-                            "description": "Stem Fission only. Small defaults to medium, Large to highest"},
+                            "description": "Fast is Small only. Small defaults to medium, Large to highest"},
+                "mixture_consistency": {"type": "boolean",
+                                        "description": "Share the mix residual equally between Small stems"},
                 "device": {"type": "string", "description": "Stem Fission or demucs device"},
                 "layout": {"type": "string", "enum": list(LAYOUTS),
                            "description": "Channel layout of a multichannel file, when the "
@@ -407,27 +409,29 @@ class Server:
             raise ValueError(f"{os.path.basename(source)} is already a stem file")
         cfg = config.load()
         separator, layout = args.get("separator"), args.get("layout")
-        separator, quality, device = jobs.separation_options(
-            cfg, separator, args.get("quality"), args.get("device"))
+        separator, quality, device, mixture_consistency = jobs.separation_options(
+            cfg, separator, args.get("quality"), args.get("device"), args.get("mixture_consistency"))
         path = jobs.separated_output(source, self.out_dir, cfg, separator, layout)
         with self._separating:
             if os.path.exists(path) and not args.get("overwrite"):
                 if quality:
                     from . import ffmpeg as ff
                     tags = ff.probe(ff.find_ffmpeg(), path).get("format", {}).get("tags", {})
-                    if fission.description(separator, quality) not in tags.get("comment", ""):
-                        raise ValueError("existing file has different or unknown Stem Fission quality, "
+                    expected = fission.description(separator, quality, mixture_consistency)
+                    if expected not in tags.get("comment", ""):
+                        raise ValueError("existing file has different or unknown Stem Fission settings, "
                                          "set overwrite to replace it")
                 return {"path": path, "already_separated": True}
             written = jobs.separate_file(source, self.out_dir, cfg, separator=separator,
-                                         quality=quality, device=device,
+                                         quality=quality, device=device, mixture_consistency=mixture_consistency,
                                          layout=layout, fmt="ni-stem",
                                          progress=self._progress(token, "separating"))
         stem_set = written.stem_set
         result = {"path": written.path, "title": stem_set.title, "artist": stem_set.artist,
                   "album": stem_set.album, "bpm": stem_set.bpm, "key": stem_set.key, "genre": stem_set.genre,
                   "separator": stem_set.extra["separator"], "read_as": stem_set.extra["layout"],
-                  "quality": stem_set.extra.get("quality")}
+                  "quality": stem_set.extra.get("quality"),
+                  "mixture_consistency": stem_set.extra.get("mixture_consistency")}
         return {k: v for k, v in result.items() if v is not None}
 
     def _detect(self, args: dict, token) -> dict:

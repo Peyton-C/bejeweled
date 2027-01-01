@@ -658,7 +658,8 @@ def _weights(bounds: list[int], length: int, fade: int) -> list[np.ndarray]:
 def extend(stem_set: StemSet, other_path: str, work_dir: str,
            separator: str = DEFAULT_SEPARATOR, model: str | None = None,
            device: str | None = None, progress=None, ffmpeg: str | None = None,
-           session: sep.Session | None = None, quality: str | None = None) -> StemSet:
+           session: sep.Session | None = None, quality: str | None = None,
+           mixture_consistency: bool = False) -> StemSet:
     """Lay real stems along another version of the song, with what only that version
     has separated from it.
 
@@ -737,6 +738,7 @@ def extend(stem_set: StemSet, other_path: str, work_dir: str,
             active_session = session
             if active_session is None and stretches:
                 active_session = sep.open_session(stack, separator, quality=quality,
+                                                  mixture_consistency=mixture_consistency,
                                                   device=device, ffmpeg=ffmpeg)
             for index, (start, end) in enumerate(stretches):
                 low, high = max(0, start - context), min(length, end + context)
@@ -900,7 +902,8 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
              acapella: str | None = None, separator: str = DEFAULT_SEPARATOR,
              model: str | None = None, device: str | None = None, progress=None,
              ffmpeg: str | None = None, on_aligned=None,
-             session: sep.Session | None = None, quality: str | None = None) -> StemSet:
+             session: sep.Session | None = None, quality: str | None = None,
+             mixture_consistency: bool = False) -> StemSet:
     """Build a StemSet from any two or all of a song's mix, instrumental and acapella.
 
     With a mix, each part is lined up to it and brought to its level, and the mix is
@@ -987,6 +990,7 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
             active_session = session
             if active_session is None and queue:
                 active_session = sep.open_session(stack, separator, quality=quality,
+                                                  mixture_consistency=mixture_consistency,
                                                   device=device, ffmpeg=ffmpeg)
             for index, (name, part) in enumerate(queue.items()):
                 path = _encode(ffmpeg, part, rate, os.path.join(scratch, f"{name}.wav"))

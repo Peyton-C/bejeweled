@@ -60,8 +60,10 @@ find_cover = true
 # roformer gives six stems. fission-small, fission-large, hybrid and demucs give four.
 separator = "roformer"
 
-# Stem Fission only, medium, high or highest. Small defaults to medium, Large to highest.
+# Stem Fission, fast (Small only), medium, high or highest. Large defaults to highest.
 # quality = "medium"
+# Share the residual equally between Small's four stems.
+# mixture_consistency = false
 
 # The demucs model, for demucs and the second half of the hybrid. Left unset,
 # demucs uses htdemucs and the hybrid htdemucs_ft.
