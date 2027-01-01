@@ -533,3 +533,24 @@ def test_vocals_only_uses_dedicated_vocal_model(ffmpeg, fake_audio_separator, tm
 
 
 
+
+
+def test_fission_batch_reuses_one_model_across_layouts(ffmpeg, fake_fission, tmp_path):
+    import json
+    from bejeweled import jobs
+    from pcmusic import audio
+
+    paths = [_render(ffmpeg, tmp_path / f"song{n}.wav", n, layout)
+             for n, layout in [(2, "stereo"), (6, "5.1"), (16, None)]]
+    cfg = {"separate": {"separator": "fission-small", "quality": "highest"}}
+    results = jobs.separate_batch(paths, str(tmp_path / "out"), cfg, fmt="files", device="cpu")
+    assert len(results) == 3
+    for (path, written), marker in zip(results, ["(SFS)", "(SFS SR)", "(SFS AT)"]):
+        stems = written.stem_set
+        assert stems.title.endswith(marker)
+        assert stems.extra["quality"] == "highest"
+        assert set(stems.names()) == {"Vocals", "Drums", "Bass", "Other"}
+        assert audio.streams(stems.stems[0].path)[0]["rate"] == 48000
+        assert _residual_db(ffmpeg, [s.path for s in stems.stems], stems.master) < -120
+    options = json.loads(fake_fission.read_text())
+    assert (options["model"], options["quality"], options["device"]) == ("v1-Small", "highest", "cpu")

@@ -14,19 +14,6 @@ import sys
 import traceback
 
 
-def _open_protocol():
-    """Reserve fd 1 for JSON responses and send all library stdout to stderr."""
-    proto_fd = os.dup(1)
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr
-    return os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
-
-
-def _send(proto, payload: dict) -> None:
-    proto.write(json.dumps(payload) + "\n")
-    proto.flush()
-
-
 # Chunks whose unscaled sample peak sits below -80 dBFS are digital silence (common in
 # Atmos wide, height and surround groups outside choruses) and skip GPU inference.
 _SILENCE_PEAK = 1e-4
@@ -104,7 +91,9 @@ def _separate_job(separator, inputs: list[str], out_dir: str, headroom_peak: flo
 
 
 def main(argv: list[str] | None = None) -> int:
-    proto = _open_protocol()
+    from _worker import open_protocol, send
+
+    proto = open_protocol()
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--model-dir", required=True)
@@ -140,10 +129,10 @@ def main(argv: list[str] | None = None) -> int:
         state: dict = {"out_dir": args.model_dir, "base": "", "gain": 1.0, "stems": {}}
         _install_hooks(separator, state, args.sample_rate)
     except BaseException as exc:
-        _send(proto, {"ready": False, "error": f"{exc}\n{traceback.format_exc()}"})
+        send(proto, {"ready": False, "error": f"{exc}\n{traceback.format_exc()}"})
         return 1
 
-    _send(proto, {"ready": True})
+    send(proto, {"ready": True})
 
     for line in sys.stdin:
         line = line.strip()
@@ -152,20 +141,20 @@ def main(argv: list[str] | None = None) -> int:
         try:
             req = json.loads(line)
         except ValueError as exc:
-            _send(proto, {"ok": False, "error": f"invalid request: {exc}"})
+            send(proto, {"ok": False, "error": f"invalid request: {exc}"})
             continue
         cmd = req.get("cmd")
         if cmd == "quit":
             break
         if cmd != "separate":
-            _send(proto, {"ok": False, "error": f"unknown command: {cmd!r}"})
+            send(proto, {"ok": False, "error": f"unknown command: {cmd!r}"})
             continue
         try:
             stems = _separate_job(separator, req["inputs"], req["out_dir"],
                                   args.headroom_peak, state)
-            _send(proto, {"ok": True, "stems": stems})
+            send(proto, {"ok": True, "stems": stems})
         except BaseException as exc:
-            _send(proto, {"ok": False, "error": str(exc)})
+            send(proto, {"ok": False, "error": str(exc)})
     return 0
 
 

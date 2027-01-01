@@ -20,7 +20,7 @@ FFmpeg is taken from your `PATH`. Set `BEJEWELED_FFMPEG` to override it.
 
 `bejeweled analyze` needs PyTorch and Beat This, installed with `uv sync --extra grid`, see [Beat grids and sections](docs/analyze.md).
 
-`bejeweled separate` and `bejeweled combine` need audio-separator or demucs, neither of which is installed with bejeweled, see [Separation](docs/separate.md).
+`bejeweled separate` and `bejeweled combine` use a separately installed separator, see [Separation](docs/separate.md).
 
 ## Use
 ```sh
@@ -62,7 +62,7 @@ Each source is its own subcommand, so `bejeweled festival --help` lists what Fes
 ## Docs
 | Doc | Covers |
 | --- | --- |
-| [Separation](docs/separate.md) | Splitting stereo, 5.1 and Dolby Atmos audio with RoFormer, hybrid or demucs, and batch pipelining |
+| [Separation](docs/separate.md) | Splitting stereo, 5.1 and Dolby Atmos audio with Stem Fission, RoFormer, hybrid or demucs, and batch pipelining |
 | [Combining](docs/combine.md) | Grafting the explicit vocal into clean stems, laying stems along another edit of the song, and separating with an instrumental or acapella to help |
 | [Fortnite Festival](docs/festival.md) | Ripping tracks, the metadata Festival provides, count-in removal and automatic provenance checks |
 | [Separation detection](docs/detect.md) | Detecting source-separated stems and localized grafts or samples across stem files, loose or muxed pairs and standalone stems, plus stored provenance metadata |

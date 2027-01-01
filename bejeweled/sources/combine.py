@@ -68,7 +68,6 @@ from pcmusic.stems import Stem, StemSet
 
 from .. import demucs as dm
 from .. import ffmpeg as ff
-from .. import roformer as rf
 from . import separate as sep
 from .separate import DEFAULT_SEPARATOR, SEPARATOR_CODES
 
@@ -659,7 +658,7 @@ def _weights(bounds: list[int], length: int, fade: int) -> list[np.ndarray]:
 def extend(stem_set: StemSet, other_path: str, work_dir: str,
            separator: str = DEFAULT_SEPARATOR, model: str | None = None,
            device: str | None = None, progress=None, ffmpeg: str | None = None,
-           session: rf.Session | None = None) -> StemSet:
+           session: sep.Session | None = None, quality: str | None = None) -> StemSet:
     """Lay real stems along another version of the song, with what only that version
     has separated from it.
 
@@ -736,11 +735,9 @@ def extend(stem_set: StemSet, other_path: str, work_dir: str,
     try:
         with ExitStack() as stack:
             active_session = session
-            if active_session is None and stretches and separator != "demucs":
-                rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
-                owned = rf.try_session(rf_model, ffmpeg=ffmpeg)
-                if owned is not None:
-                    active_session = stack.enter_context(owned)
+            if active_session is None and stretches:
+                active_session = sep.open_session(stack, separator, quality=quality,
+                                                  device=device, ffmpeg=ffmpeg)
             for index, (start, end) in enumerate(stretches):
                 low, high = max(0, start - context), min(length, end + context)
                 clip = _encode(ffmpeg, other[low:high], rate,
@@ -903,7 +900,7 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
              acapella: str | None = None, separator: str = DEFAULT_SEPARATOR,
              model: str | None = None, device: str | None = None, progress=None,
              ffmpeg: str | None = None, on_aligned=None,
-             session: rf.Session | None = None) -> StemSet:
+             session: sep.Session | None = None, quality: str | None = None) -> StemSet:
     """Build a StemSet from any two or all of a song's mix, instrumental and acapella.
 
     With a mix, each part is lined up to it and brought to its level, and the mix is
@@ -919,7 +916,7 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
     """
     given = given_parts(mix, instrumental, acapella)
     ffmpeg = ff.find_ffmpeg(ffmpeg)
-    # Every separator writes at this rate, whatever it was given
+    # Align and separate all assembly parts at the same rate
     rate = dm.SAMPLE_RATE
     info = {name: _stereo_info(ffmpeg, name, path) for name, path in given.items()}
     audio = {name: _decode(ffmpeg, path, rate) for name, path in given.items()}
@@ -988,11 +985,9 @@ def assemble(work_dir: str, mix: str | None = None, instrumental: str | None = N
         models = None
         with ExitStack() as stack:
             active_session = session
-            if active_session is None and queue and separator != "demucs":
-                rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
-                owned = rf.try_session(rf_model, ffmpeg=ffmpeg)
-                if owned is not None:
-                    active_session = stack.enter_context(owned)
+            if active_session is None and queue:
+                active_session = sep.open_session(stack, separator, quality=quality,
+                                                  device=device, ffmpeg=ffmpeg)
             for index, (name, part) in enumerate(queue.items()):
                 path = _encode(ffmpeg, part, rate, os.path.join(scratch, f"{name}.wav"))
                 sep_kwargs = dict(separator=separator, model=model, device=device,

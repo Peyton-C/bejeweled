@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 
-from . import __version__, config, jobs
+from . import __version__, config, fission, jobs
 from .sources.separate import LAYOUTS, SEPARATORS
 
 # Newest first. Tools and progress read the same in all of them, so the client gets
@@ -37,8 +37,8 @@ INSTRUCTIONS = (
     "model, which takes minutes and is less clean than real stems. detect_provenance "
     "checks whether a stem file, loose pair, muxed stream pair or standalone stem "
     "carries source-separation phase signatures without modifying the input files. "
-    "Titles end in a marker for where the stems came from: (FN) Festival, (RF), (HY) "
-    "or (DE) a separation."
+    "Titles end in a marker for where the stems came from: (FN) Festival, (RF), (HY), "
+    "(DE), (SFS) or (SFL) a separation."
 )
 
 TOOLS = [
@@ -99,8 +99,10 @@ TOOLS = [
             "properties": {
                 "path": {"type": "string", "description": "The audio file, as a full path"},
                 "separator": {"type": "string", "enum": list(SEPARATORS),
-                              "description": "roformer is the cleanest, demucs several times "
-                                             "faster. Default: the configured one, or roformer"},
+                              "description": "roformer separates guitar and piano, Stem Fission gives four stems"},
+                "quality": {"type": "string", "enum": list(fission.QUALITIES),
+                            "description": "Stem Fission only. Small defaults to medium, Large to highest"},
+                "device": {"type": "string", "description": "Stem Fission or demucs device"},
                 "layout": {"type": "string", "enum": list(LAYOUTS),
                            "description": "Channel layout of a multichannel file, when the "
                                           "error says it cannot be told"},
@@ -405,17 +407,27 @@ class Server:
             raise ValueError(f"{os.path.basename(source)} is already a stem file")
         cfg = config.load()
         separator, layout = args.get("separator"), args.get("layout")
+        separator, quality, device = jobs.separation_options(
+            cfg, separator, args.get("quality"), args.get("device"))
         path = jobs.separated_output(source, self.out_dir, cfg, separator, layout)
         with self._separating:
             if os.path.exists(path) and not args.get("overwrite"):
+                if quality:
+                    from . import ffmpeg as ff
+                    tags = ff.probe(ff.find_ffmpeg(), path).get("format", {}).get("tags", {})
+                    if fission.description(separator, quality) not in tags.get("comment", ""):
+                        raise ValueError("existing file has different or unknown Stem Fission quality, "
+                                         "set overwrite to replace it")
                 return {"path": path, "already_separated": True}
             written = jobs.separate_file(source, self.out_dir, cfg, separator=separator,
+                                         quality=quality, device=device,
                                          layout=layout, fmt="ni-stem",
                                          progress=self._progress(token, "separating"))
         stem_set = written.stem_set
         result = {"path": written.path, "title": stem_set.title, "artist": stem_set.artist,
                   "album": stem_set.album, "bpm": stem_set.bpm, "key": stem_set.key, "genre": stem_set.genre,
-                  "separator": stem_set.extra["separator"], "read_as": stem_set.extra["layout"]}
+                  "separator": stem_set.extra["separator"], "read_as": stem_set.extra["layout"],
+                  "quality": stem_set.extra.get("quality")}
         return {k: v for k, v in result.items() if v is not None}
 
     def _detect(self, args: dict, token) -> dict:

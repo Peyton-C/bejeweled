@@ -194,3 +194,23 @@ def test_a_same_titled_song_by_someone_else_is_not_mistaken_for_this_one(talk, t
     assert "path" not in found["tracks"][0]
     text, failed = result(talk(call("download_festival", {"id": "a1"})))
     assert failed and "Nancy Sinatra" in text
+
+
+def test_fission_quality_and_reuse(talk, tmp_path, fake_fission):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg not available")
+    path = str(tmp_path / "Song.wav")
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+                    "-ac", "2", path], check=True)
+    args = dict(path=path, separator="fission-large", quality="medium", device="cpu")
+    output, failed = result(talk(call("separate_song", args)))
+    assert not failed, output
+    assert output["quality"] == "medium"
+    assert output["path"].endswith("Song (SFL).stem.mp4")
+    assert result(talk(call("separate_song", args)))[0]["already_separated"]
+    message, failed = result(talk(call("separate_song", dict(args, quality="high"))))
+    assert failed and "overwrite" in message
+    assert len(fake_fission.read_text().splitlines()) == 1

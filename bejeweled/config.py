@@ -57,21 +57,22 @@ write_provenance = true
 find_cover = true
 
 [separate]
-# roformer is the cleanest. hybrid is a little less clean but never lost to demucs
-# on a track. demucs is several times faster than either, and needs no
-# audio-separator.
+# roformer gives six stems. fission-small, fission-large, hybrid and demucs give four.
 separator = "roformer"
+
+# Stem Fission only, medium, high or highest. Small defaults to medium, Large to highest.
+# quality = "medium"
 
 # The demucs model, for demucs and the second half of the hybrid. Left unset,
 # demucs uses htdemucs and the hybrid htdemucs_ft.
 # model = "htdemucs"
 
-# demucs's device: cpu, cuda or mps. Left unset, Apple Silicon uses mps and
-# anything else lets demucs choose. audio-separator picks its own.
+# Stem Fission and demucs take cpu or cuda, including ROCm. Stem Fission
+# chooses cuda when available. demucs also takes mps on Apple Silicon.
 # device = "mps"
 
 # Mark separated titles so they are not mistaken for real stems. Each separator has
-# its own letters, RF for roformer, HY for hybrid and DE for demucs, followed by SR
+# its own letters, RF, HY, DE, SFS or SFL, followed by SR
 # for a surround mix or AT for an Atmos render: (RF), (RF SR), (RF AT). Setting
 # title_suffix here replaces them all.
 mark_titles = true

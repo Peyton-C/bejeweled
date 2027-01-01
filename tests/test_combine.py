@@ -735,3 +735,37 @@ def test_the_same_edit_is_refused(band_files, stand_in, tmp_path):
     with pytest.raises(ValueError, match="same edit"):
         jobs.extend_file(band_files["folder"], band_files["master"], str(out), {})
     assert not out.exists() or os.listdir(out) == []
+
+
+def test_fission_graft_loads_only_vocals(stem_files, fake_fission, tmp_path):
+    import json
+
+    written = jobs.graft_file(stem_files["folder"], stem_files["donor"], str(tmp_path / "out"),
+                              {}, separator="fission-large", fmt="files", provenance="none")
+    assert written.stem_set.title.endswith("(+SFL)")
+    options = json.loads(fake_fission.read_text())
+    assert options["stems"] == ["vocals"]
+    assert options["quality"] == "highest"
+
+
+def test_fission_extension(band_files, fake_fission, tmp_path):
+    written = jobs.extend_file(band_files["folder"], band_files["extended"], str(tmp_path / "out"),
+                               {}, separator="fission-small", fmt="files", provenance="none")
+    assert written.stem_set.title.endswith("(FN +SFS)")
+    assert len(fake_fission.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("helpers, marker", [
+    ({"instrumental": "pumped"}, "(SFL IN)"),
+    ({"acapella": "acapella"}, "(SFL AC)"),
+    ({"instrumental": "instrumental", "acapella": "acapella"}, "(SFL AC IN)"),
+])
+def test_fission_assembly(parts, fake_fission, tmp_path, helpers, marker):
+    import json
+
+    written = jobs.assemble_file(str(tmp_path / "out"), {}, mix=parts["mix"],
+                                 **{k: parts[v] for k, v in helpers.items()},
+                                 separator="fission-large", quality="high", provenance="none",
+                                 fmt="files")
+    assert written.stem_set.title.endswith(marker)
+    assert json.loads(fake_fission.read_text())["quality"] == "high"

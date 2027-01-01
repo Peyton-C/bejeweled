@@ -5,6 +5,7 @@ bejeweled builds one set of stems from more than one version of the same song.
 bejeweled combine graft "Work Work (FN).stem.mp4" "Work Bitch.flac" --title "Work Bitch"
 bejeweled combine graft ./clean-stems/ "Explicit.flac"
 bejeweled combine graft "Clean.stem.mp4" "Explicit.flac" --separator hybrid
+bejeweled combine graft "Clean.stem.mp4" "Explicit.flac" --separator fission-large
 bejeweled combine extend "HOT TO GO! (FN).stem.mp4" "HOT TO GO! (Demo Version).flac"
 bejeweled combine assemble --mix "Song.flac" --instrumental "Song (Instrumental).flac"
 bejeweled combine assemble --instrumental "Instrumental.flac" --acapella "Acapella.flac" --title "Song"
@@ -17,7 +18,7 @@ The first argument is the clean stems, as a `.stem.mp4` or a folder of stems, an
 
 bejeweled finds the offset between the two itself, so they need not start together. They do need to be the same recording at the same speed and arrangement, and bejeweled refuses a pair that drifts apart rather than grafting out of step.
 
-After a graft bejeweled prints where each one was made. Listen to those places with the vocal soloed before trusting the file, the seams are where a graft shows.
+bejeweled lists each graft. Listen to those places with the vocal soloed, differences between the real and separated vocals can trigger a graft even where the words are the same.
 
 | Difference | What bejeweled does |
 | --- | --- |
@@ -67,12 +68,13 @@ With a mix, bejeweled lines each part up to it and matches its level itself, and
 Every part must be stereo. A part that is not the same edit as the mix, a radio edit's instrumental against the album version, is refused or leaves the difference in the stems.
 
 ## Options
-`--separator`, `--model` and `--device` apply to every action.
+`--separator`, `--quality`, `--model` and `--device` apply to every action.
 
 | Option | Config | Default |
 | --- | --- | --- |
 | `--title` | | graft: the explicit file's title tag, or the stems' title. extend: the other version's title tag, or its file name. assemble: the title tag of the mix, or of the instrumental |
 | `--separator` | `separator` under `[separate]` | `roformer` |
+| `--quality` | `quality` under `[separate]` | `medium` for Stem Fission Small, `highest` for Large |
 | `--model` | `model` under `[separate]` | as for `separate` |
 | `--device` | `device` under `[separate]` | as for `separate` |
 | `--provenance` | `provenance` under `[combine]` | `excerpt` |
@@ -82,20 +84,20 @@ Pass `--title` to a graft when the two versions are named differently, as a clea
 ## Title marker
 Part of the vocal is a separation, so bejeweled marks the title to keep the file from passing for real stems of the explicit release. The separator's letters follow a plus, and join a marker the stems already carried.
 
-| Stems | roformer | hybrid | demucs |
-| --- | --- | --- | --- |
-| Unmarked | `(+RF)` | `(+HY)` | `(+DE)` |
-| Marked `(FN)` | `(FN +RF)` | `(FN +HY)` | `(FN +DE)` |
+| Stems | roformer | hybrid | demucs | Stem Fission Small | Stem Fission Large |
+| --- | --- | --- | --- | --- | --- |
+| Unmarked | `(+RF)` | `(+HY)` | `(+DE)` | `(+SFS)` | `(+SFL)` |
+| Marked `(FN)` | `(FN +RF)` | `(FN +HY)` | `(FN +DE)` | `(FN +SFS)` | `(FN +SFL)` |
 
 An extension that separated anything is marked the same way, `(+RF)` or `(FN +RF)`. One that separated nothing is the real stems cut to another edit, and keeps only the marker the stems had.
 
 An assembly is still a separation, so it is marked as one, with letters for the parts that helped: `AC` for an acapella and `IN` for an instrumental.
 
-| Given | roformer | hybrid | demucs |
-| --- | --- | --- | --- |
-| Mix and instrumental | `(RF IN)` | `(HY IN)` | `(DE IN)` |
-| Mix and acapella | `(RF AC)` | `(HY AC)` | `(DE AC)` |
-| Instrumental and acapella, with or without the mix | `(RF AC IN)` | `(HY AC IN)` | `(DE AC IN)` |
+| Given | roformer | hybrid | demucs | Stem Fission Small | Stem Fission Large |
+| --- | --- | --- | --- | --- | --- |
+| Mix and instrumental | `(RF IN)` | `(HY IN)` | `(DE IN)` | `(SFS IN)` | `(SFL IN)` |
+| Mix and acapella | `(RF AC)` | `(HY AC)` | `(DE AC)` | `(SFS AC)` | `(SFL AC)` |
+| Instrumental and acapella, with or without the mix | `(RF AC IN)` | `(HY AC IN)` | `(DE AC IN)` | `(SFS AC IN)` | `(SFL AC IN)` |
 
 Pass `--suffix` to change it, or `--no-suffix` to drop it, and set `mark_titles = false` under `[combine]` to turn it off entirely.
 

@@ -14,9 +14,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+from pcmusic.markers import mark_title
 from pcmusic.stems import Stem, StemSet
 
-from . import __version__, config
+from . import __version__, config, fission
 from .writers import engine_stem, ni_stem
 
 FORMATS = ("ni-stem", "engine", "files")
@@ -1135,6 +1136,20 @@ def _separator(separator: str | None, cfg: dict) -> str:
     return separator
 
 
+def separation_options(cfg: dict, separator: str | None = None, quality: str | None = None,
+                       device: str | None = None) -> tuple[str, str | None, str | None]:
+    """Resolve the same options for every job and for MCP's existing-file check."""
+    from . import demucs as dm
+
+    separator = _separator(separator, cfg)
+    device = device or cfg.get("separate", {}).get("device")
+    if separator in ("demucs", "hybrid"):
+        device = device or dm.default_device()
+    if quality is None and separator in fission.MODELS:
+        quality = cfg.get("separate", {}).get("quality")
+    return separator, fission.resolve_quality(separator, quality), device
+
+
 def _separate_suffix(cfg: dict, layout: str, separator: str, suffix: str | None,
                      no_suffix: bool) -> str | None:
     from .sources import separate
@@ -1164,7 +1179,7 @@ def separated_output(path: str, out_dir: str, cfg: dict, separator: str | None =
     marker = _separate_suffix(cfg, separate.file_layout(info, layout),
                               _separator(separator, cfg), suffix, no_suffix)
     if marker:
-        title = f"{title} {marker}"
+        title = mark_title(title, marker)
     return os.path.join(os.path.abspath(out_dir), f"{safe(title)}.stem.mp4")
 
 
@@ -1176,7 +1191,6 @@ def _separate_stage(path: str, out_dir: str, cfg: dict, *, separator: str, fmt: 
     """Run only the separation step for one file, returning `(stem_set, work, is_temp)`."""
     import tempfile
 
-    from . import demucs as dm
     from .sources import separate
 
     sep_cfg = cfg.get("separate", {})
@@ -1193,7 +1207,7 @@ def _separate_stage(path: str, out_dir: str, cfg: dict, *, separator: str, fmt: 
         stem_set = separate.separate(
             path, work, layout=layout, separator=separator,
             model=model or sep_cfg.get("model"),
-            device=device or sep_cfg.get("device") or dm.default_device(),
+            device=device,
             progress=progress, session=session,
         )
     except BaseException:
@@ -1204,7 +1218,7 @@ def _separate_stage(path: str, out_dir: str, cfg: dict, *, separator: str, fmt: 
 
     marker = _separate_suffix(cfg, stem_set.extra["layout"], separator, suffix, no_suffix)
     if marker:
-        stem_set.title = f"{stem_set.title} {marker}"
+        stem_set.title = mark_title(stem_set.title, marker)
     if cfg.get("metadata", {}).get("write_comment", True):
         stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
     return stem_set, work, is_temp
@@ -1243,7 +1257,7 @@ def _finish_separate(path: str, out_dir: str, work: str, is_temp: bool, stem_set
 
 
 def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None = None,
-                  layout: str | None = None, model: str | None = None,
+                  quality: str | None = None, layout: str | None = None, model: str | None = None,
                   device: str | None = None, suffix: str | None = None,
                   no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                   palette: str | None = None, engine_library: str | None = None,
@@ -1251,18 +1265,15 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
                   analyze: bool | None = None, session=None) -> Written:
     from contextlib import ExitStack
 
-    from . import roformer as rf
+    from .sources import separate
 
     fmt = _format(fmt, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     out_dir = os.path.abspath(out_dir)
-    separator = _separator(separator, cfg)
+    separator, quality, device = separation_options(cfg, separator, quality, device)
     with ExitStack() as stack:
-        if session is None and separator != "demucs":
-            rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
-            owned = rf.try_session(rf_model)
-            if owned is not None:
-                session = stack.enter_context(owned)
+        if session is None:
+            session = separate.open_session(stack, separator, quality=quality, device=device)
         stem_set, work, is_temp = _separate_stage(
             path, out_dir, cfg, separator=separator, fmt=fmt, layout=layout, model=model,
             device=device, suffix=suffix, no_suffix=no_suffix, progress=progress,
@@ -1275,7 +1286,7 @@ def separate_file(path: str, out_dir: str, cfg: dict, *, separator: str | None =
 
 
 def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
-                   separator: str | None = None, layout: str | None = None,
+                   separator: str | None = None, quality: str | None = None, layout: str | None = None,
                    model: str | None = None, device: str | None = None,
                    suffix: str | None = None, no_suffix: bool = False,
                    fmt: str | None = None, codec: str | None = None,
@@ -1283,7 +1294,7 @@ def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
                    engine_key: str | None = None, analyze: bool | None = None,
                    on_start=None, on_done=None, on_error=None,
                    progress_factory=None) -> list[tuple[str, Written | Exception]]:
-    """Separate a batch with a warm RoFormer worker and overlapped CPU encoding.
+    """Separate a batch with a warm separator worker and overlapped CPU encoding.
 
     Each track separates sequentially on the GPU while finished tracks encode, tag and
     optionally run CPU analysis in a bounded background pool. A failed file is reported
@@ -1293,18 +1304,17 @@ def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
 
     from . import demucs as dm
     from . import ffmpeg as ff
-    from . import roformer as rf
+    from .sources import separate
 
     fmt = _format(fmt, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     out_dir = os.path.abspath(out_dir)
-    separator = _separator(separator, cfg)
+    separator, quality, device = separation_options(cfg, separator, quality, device)
 
     # Resolve tools upfront so a missing binary fails before starting the batch
     ffmpeg = ff.find_ffmpeg()
-    if separator != "roformer":
+    if separator in ("hybrid", "demucs"):
         dm.find_demucs()
-    audio_separator = rf.find_audio_separator() if separator != "demucs" else None
 
     do_analyze = (cfg.get("analyze", {}).get("on_write", False) if analyze is None else analyze)
     analyze_on_gpu = do_analyze and cfg.get("analyze", {}).get("device", "cpu") != "cpu"
@@ -1317,10 +1327,8 @@ def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
     in_flight = threading.Semaphore(encode_workers + 1)
 
     with ExitStack() as stack:
-        session = None
-        if audio_separator is not None:
-            rf_model = rf.STEMS_MODEL if separator == "roformer" else rf.VOCALS_MODEL
-            session = stack.enter_context(rf.Session(audio_separator, rf_model, ffmpeg=ffmpeg))
+        session = separate.open_session(stack, separator, quality=quality, device=device,
+                                        ffmpeg=ffmpeg, batch=True)
 
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=encode_workers)) if overlap_encode else None
         futures = []
@@ -1382,7 +1390,7 @@ def separate_batch(paths: list[str], out_dir: str, cfg: dict, *,
 # --------------------------------------------------------------------------- combine
 
 def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | None = None,
-               separator: str | None = None, model: str | None = None,
+               separator: str | None = None, quality: str | None = None, model: str | None = None,
                device: str | None = None, suffix: str | None = None,
                no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                palette: str | None = None, engine_library: str | None = None,
@@ -1396,7 +1404,6 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
     """
     import shutil
 
-    from . import demucs as dm
     from . import ffmpeg as ff
     from .sources import combine, local, separate
 
@@ -1404,7 +1411,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
     prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
-    separator = _separator(separator, cfg)
+    separator, quality, device = separation_options(cfg, separator, quality, device)
     out_dir = os.path.abspath(out_dir)
     if not os.path.isfile(mix):
         raise FileNotFoundError(f"no such file: {mix}")
@@ -1445,20 +1452,17 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
 
         from contextlib import ExitStack
 
-        from . import roformer as rf
-
         # Graft only uses the vocal stem, so RoFormer and hybrid run the dedicated
         # vocal model (2x faster and +0.11 dB vocal SDR over BS-Roformer-SW on 8 clips).
         with ExitStack() as stack:
             active_session = session
-            if active_session is None and separator != "demucs":
-                owned = rf.try_session(rf.VOCALS_MODEL, ffmpeg=ffmpeg)
-                if owned is not None:
-                    active_session = stack.enter_context(owned)
+            if active_session is None:
+                active_session = separate.open_session(stack, separator, quality=quality,
+                                                       device=device, ffmpeg=ffmpeg, vocals_only=True)
             sep_kwargs = dict(
                 separator=separator,
                 model=model or sep_cfg.get("model"),
-                device=device or sep_cfg.get("device") or dm.default_device(),
+                device=device,
                 progress=progress,
                 vocals_only=True,
             )
@@ -1521,7 +1525,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
 
 
 def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | None = None,
-                separator: str | None = None, model: str | None = None,
+                separator: str | None = None, quality: str | None = None, model: str | None = None,
                 device: str | None = None, suffix: str | None = None,
                 no_suffix: bool = False, fmt: str | None = None, codec: str | None = None,
                 palette: str | None = None, engine_library: str | None = None,
@@ -1536,7 +1540,6 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
     """
     import shutil
 
-    from . import demucs as dm
     from . import ffmpeg as ff
     from .sources import combine, local, separate
 
@@ -1544,7 +1547,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
     prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
-    separator = _separator(separator, cfg)
+    separator, quality, device = separation_options(cfg, separator, quality, device)
     out_dir = os.path.abspath(out_dir)
     if not os.path.isfile(mix):
         raise FileNotFoundError(f"no such file: {mix}")
@@ -1580,9 +1583,9 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
                 on_provenance(input_prov, prov_mode)
 
         stem_set = combine.extend(
-            given, mix, work, separator=separator,
+            given, mix, work, separator=separator, quality=quality,
             model=model or sep_cfg.get("model"),
-            device=device or sep_cfg.get("device") or dm.default_device(),
+            device=device,
             progress=progress, ffmpeg=ffmpeg, session=session,
         )
         report = stem_set.extra["extension"]
@@ -1629,7 +1632,7 @@ def extend_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | N
 
 def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
                   instrumental: str | None = None, acapella: str | None = None,
-                  title: str | None = None, separator: str | None = None,
+                  title: str | None = None, separator: str | None = None, quality: str | None = None,
                   model: str | None = None, device: str | None = None,
                   suffix: str | None = None, no_suffix: bool = False,
                   fmt: str | None = None, codec: str | None = None,
@@ -1641,14 +1644,13 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
 
     None of the three is written to. The mix, where there is one, is the mixdown.
     """
-    from . import demucs as dm
     from .sources import combine, separate
 
     fmt = _format(fmt, cfg)
     prov_mode = combine_provenance_mode(provenance, cfg)
     target = engine_target(fmt, cfg, engine_library, engine_key)
     sep_cfg = cfg.get("separate", {})
-    separator = _separator(separator, cfg)
+    separator, quality, device = separation_options(cfg, separator, quality, device)
     out_dir = os.path.abspath(out_dir)
     given = combine.given_parts(mix, instrumental, acapella)
     base = os.path.splitext(os.path.basename(next(iter(given.values()))))[0]
@@ -1663,9 +1665,9 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
             on_provenance(input_prov, prov_mode)
 
     stem_set = combine.assemble(
-        work, **given, separator=separator,
+        work, **given, separator=separator, quality=quality,
         model=model or sep_cfg.get("model"),
-        device=device or sep_cfg.get("device") or dm.default_device(),
+        device=device,
         progress=progress,
         on_aligned=_check_aligned if prov_mode != "none" else None,
         session=session,
@@ -1681,7 +1683,7 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
         combine.SOURCE_NAME, combine.assembly_marker(given, separator),
         combine.MARK_TITLES_BY_DEFAULT, cfg)
     if marker:
-        stem_set.title = f"{stem_set.title} {marker}"
+        stem_set.title = mark_title(stem_set.title, marker)
     if cfg.get("metadata", {}).get("write_comment", True):
         stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")
 

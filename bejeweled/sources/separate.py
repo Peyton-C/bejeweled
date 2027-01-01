@@ -1,4 +1,4 @@
-"""Any mixed song as a stem source, separated by a RoFormer, demucs, or both.
+"""Any mixed song as a stem source, separated by a chosen separator.
 
 Stereo is separated as it is. A multichannel render (5.1, 7.1.4, a 9.1.6 Atmos render)
 is folded to stereo in groups by where the mixer placed things, each group is
@@ -27,13 +27,15 @@ import numpy as np
 
 from .. import demucs as dm
 from .. import ffmpeg as ff
+from .. import fission
 from .. import roformer as rf
 from pcmusic.stems import Stem, StemSet
 
 # roformer runs BS-Roformer-SW alone. hybrid takes the vocals with a RoFormer vocal
 # model and splits what is left with demucs: +0.52 dB over htdemucs on average against
 # roformer's +0.80, but it was the only one to improve every one of ten tracks.
-SEPARATORS = ("roformer", "hybrid", "demucs")
+SEPARATORS = ("roformer", "hybrid", "demucs", *fission.MODELS)
+Session = rf.Session | fission.Session
 DEFAULT_SEPARATOR = "roformer"
 
 # The demucs model each separator uses unless told otherwise. The hybrid was measured
@@ -48,7 +50,8 @@ DEFAULT_MODELS = {"demucs": dm.DEFAULT_MODEL, "hybrid": "htdemucs_ft"}
 # either way: (ATMOS) alone would suggest the stems are still Atmos, and (AI) would
 # suggest generated audio.
 SOURCE_NAME = "separate"
-SEPARATOR_CODES = {"roformer": "RF", "hybrid": "HY", "demucs": "DE"}
+SEPARATOR_CODES = {"roformer": "RF", "hybrid": "HY", "demucs": "DE",
+                   "fission-small": "SFS", "fission-large": "SFL"}
 TITLE_MARKER = f"({SEPARATOR_CODES[DEFAULT_SEPARATOR]})"
 MARK_TITLES_BY_DEFAULT = True
 
@@ -256,15 +259,30 @@ def _extract_cover(ffmpeg: str, path: str, info: dict, out_dir: str) -> str | No
 
 # ------------------------------------------------------------------------ separate
 
+def open_session(stack, separator, *, quality=None, device=None, ffmpeg=None,
+                 vocals_only=False, batch=False):
+    """Keep the model warm across files, assembly parts or extension stretches."""
+    if separator in fission.MODELS:
+        return stack.enter_context(fission.Session(separator, quality, device, vocals_only))
+    if separator in ("roformer", "hybrid"):
+        model = rf.VOCALS_MODEL if vocals_only or separator == "hybrid" else rf.STEMS_MODEL
+        owned = (rf.Session(rf.find_audio_separator(), model, ffmpeg=ffmpeg) if batch
+                 else rf.try_session(model, ffmpeg=ffmpeg))
+        if owned is not None:
+            return stack.enter_context(owned)
+    return None
+
+
 def separate(path: str, work_dir: str, layout: str | None = None,
              separator: str = DEFAULT_SEPARATOR, model: str | None = None,
              device: str | None = None, progress=None, ffmpeg: str | None = None,
              demucs: str | None = None, audio_separator: str | None = None,
-             session: rf.Session | None = None, vocals_only: bool = False) -> StemSet:
+             session: Session | None = None, vocals_only: bool = False,
+             quality: str | None = None) -> StemSet:
     """Separate one mixed file into a StemSet, with the stems written to `work_dir`.
 
     `model` is the demucs model, used by demucs and by the second half of the hybrid,
-    and `device` is passed to demucs only; audio-separator picks its own.
+    and `device` goes to demucs or Stem Fission; audio-separator picks its own.
 
     Scratch audio goes in a hidden folder under `work_dir` rather than the system
     temp directory, since a 16 channel render runs to a few gigabytes of it.
@@ -279,9 +297,10 @@ def separate(path: str, work_dir: str, layout: str | None = None,
     if separator == "demucs" or (separator == "hybrid" and not vocals_only):
         demucs = dm.find_demucs(demucs)
         model = model or DEFAULT_MODELS[separator]
-    if separator != "demucs" and session is None:
+    if separator in ("roformer", "hybrid") and session is None:
         audio_separator = rf.find_audio_separator(audio_separator)
 
+    quality = fission.resolve_quality(separator, quality)
     info = ff.probe(ffmpeg, path)
     stream = _audio_stream(info)
     tags = read_tags(info)
@@ -305,7 +324,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         separated = _run_separator(separator, list(submixes.values()),
                                    os.path.join(scratch, "sep"), model, device, progress,
                                    ffmpeg, demucs, audio_separator, session=session,
-                                   vocals_only=vocals_only)
+                                   vocals_only=vocals_only, quality=quality)
 
         active_groups = list(submixes)
         stem_names = list(separated[submixes[active_groups[0]]])
@@ -343,7 +362,11 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         raise
     shutil.rmtree(scratch, ignore_errors=True)
 
-    if separator == "roformer":
+    extra = {"layout": layout, "groups": active_groups, "separator": separator}
+    if separator in fission.MODELS:
+        extra["quality"] = session.quality if session is not None else quality
+        source = fission.description(separator, extra["quality"])
+    elif separator == "roformer":
         source = _model_name(rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL)
     elif separator == "hybrid":
         source = (_model_name(rf.VOCALS_MODEL) if vocals_only
@@ -365,7 +388,7 @@ def separate(path: str, work_dir: str, layout: str | None = None,
         stems=stems,
         master=master,
         source=source,
-        extra={"layout": layout, "groups": active_groups, "separator": separator},
+        extra=extra,
     )
 
 
@@ -475,23 +498,20 @@ def _prune_submixes(ffmpeg: str, submixes: dict[str, str], mix_dir: str) -> dict
 
 
 def _run_separator(separator, inputs, out_dir, model, device, progress,
-                   ffmpeg, demucs, audio_separator, session: rf.Session | None = None,
-                   vocals_only: bool = False) -> dict[str, dict[str, list[str]]]:
+                   ffmpeg, demucs, audio_separator, session: Session | None = None,
+                   vocals_only: bool = False, quality=None) -> dict[str, dict[str, list[str]]]:
     """{input: {stem name: [paths that sum to that stem]}} from one separator."""
-    if separator == "roformer":
-        rf_model = rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL
-        found = (session.separate(inputs, out_dir, progress) if session is not None
-                 else rf.separate(audio_separator, inputs, out_dir, rf_model, ffmpeg, progress))
-        return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
-    if separator == "demucs":
-        found = dm.separate(demucs, inputs, out_dir, model, device, progress)
-        return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
-
-    if vocals_only:
-        # Hybrid's vocal pass is already the dedicated RoFormer vocal model
-        found = (session.separate(inputs, out_dir, progress) if session is not None
-                 else rf.separate(audio_separator, inputs, out_dir, rf.VOCALS_MODEL,
-                                  ffmpeg, progress))
+    if separator != "hybrid" or vocals_only:
+        if separator == "demucs":
+            found = dm.separate(demucs, inputs, out_dir, model, device, progress)
+        elif session is not None:
+            found = session.separate(inputs, out_dir, progress)
+        elif separator in fission.MODELS:
+            with fission.Session(separator, quality, device, vocals_only) as owned:
+                found = owned.separate(inputs, out_dir, progress)
+        else:
+            rf_model = rf.VOCALS_MODEL if vocals_only else rf.STEMS_MODEL
+            found = rf.separate(audio_separator, inputs, out_dir, rf_model, ffmpeg, progress)
         return {p: {k: [v] for k, v in stems.items()} for p, stems in found.items()}
 
     # The hybrid is two passes over every group, each reported as half the job

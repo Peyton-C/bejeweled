@@ -9,7 +9,7 @@ import tempfile
 
 from pcmusic.stems import NI_SLOTS
 
-from . import __version__, config, jobs, palette as pal
+from . import __version__, config, fission, jobs, palette as pal
 from .demucs import DemucsError
 from .ffmpeg import FFmpegError
 from .sources.separate import DEFAULT_SEPARATOR, LAYOUTS, SEPARATORS
@@ -46,6 +46,15 @@ def _add_analyze_flag(parser):
                              "`bejeweled analyze` (default: on_write under [analyze])")
 
 
+def _add_separator_options(parser):
+    parser.add_argument("--separator", choices=SEPARATORS,
+                        help=f"what separates (default: {DEFAULT_SEPARATOR})")
+    parser.add_argument("--quality", choices=fission.QUALITIES,
+                        help="Stem Fission quality (default: medium for Small, highest for Large)")
+    parser.add_argument("--model", help="demucs model, for demucs and the hybrid")
+    parser.add_argument("--device", help="Stem Fission or demucs device, ROCm counts as cuda")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bejeweled",
@@ -80,13 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_output_options(p_sep)
     p_sep.add_argument("--layout", choices=list(LAYOUTS),
                        help="channel layout of a multichannel file (default: by channel count)")
-    p_sep.add_argument("--separator", choices=list(SEPARATORS),
-                       help=f"what separates (default: {DEFAULT_SEPARATOR})")
-    p_sep.add_argument("--model", help="demucs model, for demucs and the hybrid "
-                                       "(default: htdemucs, htdemucs_ft for the hybrid)")
-    p_sep.add_argument("--device",
-                       help="demucs's device: cpu, cuda or mps, ROCm counts as cuda (default: "
-                            "mps on Apple Silicon, otherwise whatever demucs picks)")
+    _add_separator_options(p_sep)
     p_sep.add_argument("--suffix", help="appended to the title instead of a marker such as '(RF)'")
     p_sep.add_argument("--no-suffix", action="store_true", help="never append a suffix")
 
@@ -100,10 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_output_options(c_graft)
     c_graft.add_argument("--title", help="the title to give the result (default: the "
                                          "mix's title tag, or the stems' title)")
-    c_graft.add_argument("--separator", choices=list(SEPARATORS),
-                         help=f"what separates the mix (default: {DEFAULT_SEPARATOR})")
-    c_graft.add_argument("--model", help="demucs model, for demucs and the hybrid")
-    c_graft.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    _add_separator_options(c_graft)
     c_graft.add_argument("--suffix", help="appended to the title instead of a marker "
                                           "such as '(+RF)'")
     c_graft.add_argument("--no-suffix", action="store_true", help="never append a suffix")
@@ -119,10 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_output_options(c_ext)
     c_ext.add_argument("--title", help="the title to give the result (default: the "
                                        "mix's title tag, or its file name)")
-    c_ext.add_argument("--separator", choices=list(SEPARATORS),
-                       help=f"what separates what only the mix has (default: {DEFAULT_SEPARATOR})")
-    c_ext.add_argument("--model", help="demucs model, for demucs and the hybrid")
-    c_ext.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    _add_separator_options(c_ext)
     c_ext.add_argument("--suffix", help="appended to the title instead of a marker "
                                         "such as '(+RF)'")
     c_ext.add_argument("--no-suffix", action="store_true", help="never append a suffix")
@@ -139,10 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_output_options(c_asm)
     c_asm.add_argument("--title", help="the title to give the result (default: the "
                                        "title tag of the mix, or of the instrumental)")
-    c_asm.add_argument("--separator", choices=list(SEPARATORS),
-                       help=f"what separates (default: {DEFAULT_SEPARATOR})")
-    c_asm.add_argument("--model", help="demucs model, for demucs and the hybrid")
-    c_asm.add_argument("--device", help="demucs's device: cpu, cuda or mps")
+    _add_separator_options(c_asm)
     c_asm.add_argument("--suffix", help="appended to the title instead of a marker "
                                         "such as '(RF IN)'")
     c_asm.add_argument("--no-suffix", action="store_true", help="never append a suffix")
@@ -402,7 +396,7 @@ def _separate(args) -> int:
     if len(files) == 1:
         return _separate_one(files[0], args, cfg)
 
-    # A batch keeps one RoFormer worker warm and overlaps CPU encoding with the next
+    # A batch keeps one separator worker warm and overlaps CPU encoding with the next
     # separation, carrying on past a bad file rather than losing the rest of the run
     import threading
 
@@ -456,7 +450,8 @@ def _separate(args) -> int:
 
     jobs.separate_batch(
         files, args.out, cfg, separator=args.separator, layout=args.layout,
-        model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
+        model=args.model, device=args.device, quality=args.quality,
+        suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key,
         analyze=args.analyze, on_start=on_start, on_done=on_done, on_error=on_error,
@@ -493,7 +488,8 @@ def _separate_one(path, args, cfg) -> int:
     progress = _stages()
     written = jobs.separate_file(
         path, args.out, cfg, separator=args.separator, layout=args.layout,
-        model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
+        model=args.model, device=args.device, quality=args.quality,
+        suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
         analyze=args.analyze,
@@ -521,7 +517,8 @@ def _graft(args) -> int:
     progress = _stages()
     written = jobs.graft_file(
         args.stems, args.mix, args.out, cfg, title=args.title, separator=args.separator,
-        model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
+        model=args.model, device=args.device, quality=args.quality,
+        suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=progress,
         analyze=args.analyze, provenance=args.provenance,
@@ -545,7 +542,8 @@ def _extend(args) -> int:
     cfg = config.load()
     written = jobs.extend_file(
         args.stems, args.mix, args.out, cfg, title=args.title, separator=args.separator,
-        model=args.model, device=args.device, suffix=args.suffix, no_suffix=args.no_suffix,
+        model=args.model, device=args.device, quality=args.quality,
+        suffix=args.suffix, no_suffix=args.no_suffix,
         fmt=args.format, codec=args.codec, palette=args.palette,
         engine_library=args.engine_library, engine_key=args.engine_key, progress=_stages(),
         analyze=args.analyze, provenance=args.provenance,
@@ -572,7 +570,7 @@ def _assemble(args) -> int:
     cfg = config.load()
     written = jobs.assemble_file(
         args.out, cfg, mix=args.mix, instrumental=args.instrumental, acapella=args.acapella,
-        title=args.title, separator=args.separator, model=args.model, device=args.device,
+        title=args.title, separator=args.separator, model=args.model, device=args.device, quality=args.quality,
         suffix=args.suffix, no_suffix=args.no_suffix, fmt=args.format, codec=args.codec,
         palette=args.palette, engine_library=args.engine_library,
         engine_key=args.engine_key, progress=_stages(), analyze=args.analyze,

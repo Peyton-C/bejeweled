@@ -470,3 +470,12 @@ def test_a_stem_file_gains_engine_stems_where_it_stands(library, stem_set, tmp_p
     again = jobs.stem_file_to_engine(track_file, {}, engine_library=library.root)
     assert again.engine_stems == written.engine_stems
     assert len(_rows(library, "SELECT id FROM Track")) == 1
+
+
+def test_fission_engine_output(library, stem_set, tmp_path, fake_fission, monkeypatch):
+    monkeypatch.setenv("BEJEWELED_ENGINE_KEY", KEY.hex())
+    written = jobs.separate_file(stem_set.stems[0].path, str(tmp_path), {},
+                                 separator="fission-small", fmt="engine", engine_library=library.root)
+    assert os.path.isfile(written.engine_stems)
+    assert written.path.endswith("Drums (SFS).stem.mp4")
+    assert _rows(library, "SELECT title FROM Track") == [{"title": "Drums (SFS)"}]

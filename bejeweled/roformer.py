@@ -9,7 +9,6 @@ import json
 import os
 import re
 import selectors
-import shlex
 import shutil
 import signal
 import subprocess
@@ -17,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import demucs as dm
 from . import ffmpeg as ff
+from ._worker import worker_python
 
 # Six stems: drums, bass, other, vocals, guitar and piano. Against Festival's real
 # stems on ten Atmos renders it beat htdemucs by +0.80 dB on average and on nine of
@@ -158,34 +158,6 @@ def separate(exe: str, inputs: list[str], out_dir: str, model: str = STEMS_MODEL
     return found
 
 
-def _worker_python(exe: str) -> str | None:
-    """Python interpreter for an audio-separator entrypoint, or None if not one."""
-    if os.name == "nt":
-        return None
-    resolved = shutil.which(exe)
-    if not resolved or not os.path.isfile(resolved):
-        return None
-    try:
-        with open(resolved, "r", encoding="utf-8", errors="replace") as f:
-            head = [f.readline() for _ in range(12)]
-    except OSError:
-        return None
-    if not head or not head[0].startswith("#!"):
-        return None
-    if not any("audio_separator" in line for line in head[1:]):
-        return None
-    shebang = shlex.split(head[0][2:].strip())
-    if not shebang:
-        return None
-    if os.path.basename(shebang[0]) == "env" and len(shebang) >= 2:
-        python = shutil.which(shebang[1])
-    else:
-        python = shebang[0]
-    if python and os.path.isfile(python) and os.access(python, os.X_OK):
-        return python
-    return None
-
-
 class Session:
     """Keep one audio-separator process alive with a loaded, compiled model across jobs.
 
@@ -198,7 +170,7 @@ class Session:
         self.exe = exe
         self.model = model
         self.ffmpeg = ffmpeg
-        self._python = _worker_python(exe)
+        self._python = worker_python(exe, "audio_separator")
         self._proc: subprocess.Popen | None = None
         self._stdout_buf = b""
         self._stderr_buf = b""
