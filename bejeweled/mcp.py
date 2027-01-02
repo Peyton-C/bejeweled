@@ -41,6 +41,13 @@ INSTRUCTIONS = (
     "(DE), (SFS) or (SFL) a separation."
 )
 
+_ANALYSIS = {
+    "analyze": {"type": "boolean", "description": "Add a beat grid and section cues on write"},
+    "beat_model": {"type": "string", "enum": list(jobs.BEAT_MODELS)},
+    "decoder": {"type": "string", "enum": list(jobs.DECODERS), "description": "PhaseIt tempo"},
+    "repair_gaps": {"type": "boolean", "description": "Fill missed beats with PhaseIt auto"},
+}
+
 TOOLS = [
     {
         "name": "search_festival",
@@ -75,6 +82,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "id": {"type": "string", "description": "A track id from search_festival"},
+                **_ANALYSIS,
                 "overwrite": {"type": "boolean"},
                 "provenance": {
                     "type": "string",
@@ -108,6 +116,7 @@ TOOLS = [
                 "layout": {"type": "string", "enum": list(LAYOUTS),
                            "description": "Channel layout of a multichannel file, when the "
                                           "error says it cannot be told"},
+                **_ANALYSIS,
                 "overwrite": {"type": "boolean"},
             },
             "required": ["path"],
@@ -370,7 +379,7 @@ class Server:
         if track is None:
             raise ValueError(f"no Festival track with id {args.get('id')!r}, "
                              f"find one with search_festival")
-        cfg = config.load()
+        cfg = jobs.analysis_config(config.load(), args)
         raw_prov = args.get("provenance")
         if raw_prov is not None and not isinstance(raw_prov, str):
             raise ValueError("provenance must be one of excerpt, full or none")
@@ -386,7 +395,7 @@ class Server:
                     f"{path} is {track['title']} by {other}, and bejeweled names a stem "
                     f"file by its title, so this one would replace it. Move that file, "
                     f"or pass overwrite to replace it")
-            written = jobs.rip_festival(track, self.out_dir, cfg, fmt="ni-stem",
+            written = jobs.rip_festival(track, self.out_dir, cfg, fmt="ni-stem", analyze=args.get("analyze"),
                                         progress=self._progress(token, "downloading"),
                                         provenance="none")
             prov_doc = None
@@ -407,7 +416,7 @@ class Server:
         source = os.path.abspath(os.path.expanduser(str(args.get("path") or "")))
         if source.lower().endswith(".stem.mp4"):
             raise ValueError(f"{os.path.basename(source)} is already a stem file")
-        cfg = config.load()
+        cfg = jobs.analysis_config(config.load(), args)
         separator, layout = args.get("separator"), args.get("layout")
         separator, quality, device, mixture_consistency = jobs.separation_options(
             cfg, separator, args.get("quality"), args.get("device"), args.get("mixture_consistency"))
@@ -424,7 +433,7 @@ class Server:
                 return {"path": path, "already_separated": True}
             written = jobs.separate_file(source, self.out_dir, cfg, separator=separator,
                                          quality=quality, device=device, mixture_consistency=mixture_consistency,
-                                         layout=layout, fmt="ni-stem",
+                                         layout=layout, fmt="ni-stem", analyze=args.get("analyze"),
                                          progress=self._progress(token, "separating"))
         stem_set = written.stem_set
         result = {"path": written.path, "title": stem_set.title, "artist": stem_set.artist,

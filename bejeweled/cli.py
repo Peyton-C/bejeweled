@@ -40,7 +40,17 @@ def _add_output_options(parser, with_format=True):
     _add_analyze_flag(parser)
 
 
+def _add_beat_options(parser):
+    parser.add_argument("--beat-model", choices=jobs.BEAT_MODELS,
+                        help="beat tracker (default: beat-this, phaseit needs Python 3.12)")
+    parser.add_argument("--decoder", choices=jobs.DECODERS,
+                        help="PhaseIt tempo, auto (default) or constant for one tempo throughout")
+    parser.add_argument("--repair-gaps", action=argparse.BooleanOptionalAction, default=None,
+                        help="fill likely missed beats at PhaseIt segment joins (auto only)")
+
+
 def _add_analyze_flag(parser):
+    _add_beat_options(parser)
     parser.add_argument("--analyze", action=argparse.BooleanOptionalAction, default=None,
                         help="give the stem file a beat grid and section cues, see "
                              "`bejeweled analyze` (default: on_write under [analyze])")
@@ -196,6 +206,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_an = sub.add_parser("analyze", help="give stem files a beat grid and section cues "
                                           "that Mixxx reads")
+    _add_beat_options(p_an)
     p_an.add_argument("files", nargs="+", help=".stem.mp4 files, or other MP4s")
     p_an.add_argument("--lyrics", metavar="JSON",
                       help="Apple Music lyrics saved by OutOfTheWoods, for one file "
@@ -211,10 +222,10 @@ def build_parser() -> argparse.ArgumentParser:
                            "rather than one for each section")
     count = p_an.add_mutually_exclusive_group()
     count.add_argument("--double", action="store_const", dest="tempo", const=2,
-                       help="count the grid at double the tempo Beat This hears, such as "
+                       help="count the grid at double the tempo the tracker hears, such as "
                             "half-time hip-hop")
     count.add_argument("--half", action="store_const", dest="tempo", const=0.5,
-                       help="count the grid at half the tempo Beat This hears")
+                       help="count the grid at half the tempo the tracker hears")
     p_an.add_argument("--mixxx", action=argparse.BooleanOptionalAction, default=None,
                       help="also write the grid, and section cues on hotcues 9 to 32, to "
                            "Mixxx's library, for tracks already in it (default: write "
@@ -304,7 +315,7 @@ def _source_suffix(source, cfg):
 def _rip(args) -> int:
     from .sources import festival
 
-    cfg = config.load()
+    cfg = jobs.analysis_config(config.load(), vars(args))
     tracks = festival.catalog()
     track = festival.find(args.query, tracks)
     print(f"{track['artist']} - {track['title']}")
@@ -395,7 +406,7 @@ def _separate(args) -> int:
     if not files:
         raise ValueError(f"no audio files in {', '.join(args.files)}")
 
-    cfg = config.load()
+    cfg = jobs.analysis_config(config.load(), vars(args))
     if len(files) == 1:
         return _separate_one(files[0], args, cfg)
 
@@ -518,7 +529,7 @@ def _clock(seconds: float) -> str:
 
 
 def _graft(args) -> int:
-    cfg = config.load()
+    cfg = jobs.analysis_config(config.load(), vars(args))
     progress = _stages()
     written = jobs.graft_file(
         args.stems, args.mix, args.out, cfg, title=args.title, separator=args.separator,
@@ -533,7 +544,7 @@ def _graft(args) -> int:
     print()
 
     report = written.stem_set.extra["graft"]
-    print(f"  grafted {len(report.windows)} places, {report.seconds:.1f}s of "
+    print(f"  grafted {report.places}, {report.seconds:.1f}s of "
           f"{report.stem.lower()}: {' '.join(_clock(w.start) for w in report.windows)}")
     if report.only_clean:
         # Printed because nothing was done there, and it may be an edit worth checking
@@ -545,7 +556,7 @@ def _graft(args) -> int:
 
 
 def _extend(args) -> int:
-    cfg = config.load()
+    cfg = jobs.analysis_config(config.load(), vars(args))
     written = jobs.extend_file(
         args.stems, args.mix, args.out, cfg, title=args.title, separator=args.separator,
         model=args.model, device=args.device, quality=args.quality,
@@ -574,7 +585,7 @@ def _extend(args) -> int:
 
 
 def _assemble(args) -> int:
-    cfg = config.load()
+    cfg = jobs.analysis_config(config.load(), vars(args))
     written = jobs.assemble_file(
         args.out, cfg, mix=args.mix, instrumental=args.instrumental, acapella=args.acapella,
         title=args.title, separator=args.separator, model=args.model, device=args.device, quality=args.quality,
@@ -631,7 +642,7 @@ def _convert(args) -> int:
     if args.cover and not os.path.isfile(args.cover):
         raise FileNotFoundError(f"no cover image at {args.cover}")
 
-    cfg = config.load()
+    cfg = jobs.analysis_config(config.load(), vars(args))
     jobs.convert_provenance_mode(args.provenance, cfg)
     with tempfile.TemporaryDirectory(prefix="bejeweled-cover-") as work:
         args.cover = args.cover or _album_cover(args, cfg, work)
@@ -795,6 +806,8 @@ def _analyze(args) -> int:
         raise ValueError("--lyrics is one song's, so it takes one file")
     if args.no_grid and args.no_sections:
         raise ValueError("--no-grid and --no-sections leave nothing to do")
+    if args.no_grid and any(v is not None for v in (args.beat_model, args.decoder, args.repair_gaps)):
+        raise ValueError("beat options cannot be used with --no-grid")
     if args.no_grid and args.tempo:
         raise ValueError("--double and --half change the grid, which --no-grid leaves alone")
     if args.no_sections and args.audio_sections is True:
@@ -811,6 +824,7 @@ def _analyze(args) -> int:
         try:
             result = jobs.analyze_file(
                 path, cfg, grid=not args.no_grid, lyrics=args.lyrics,
+                beat_model=args.beat_model, decoder=args.decoder, repair_gaps=args.repair_gaps,
                 sections=not args.no_sections, audio_sections=args.audio_sections,
                 mixxx=args.mixxx, mixxx_library=args.mixxx_library,
                 replace_grid=args.replace_grid, replace_cues=args.replace_cues,
@@ -819,7 +833,7 @@ def _analyze(args) -> int:
             # Mixxx open or library missing, which every file after would meet too
             raise
         except (FFmpegError, ValueError, RuntimeError, FileNotFoundError) as e:
-            if len(args.files) == 1 or "Beat This" in str(e) or "PyTorch" in str(e):
+            if len(args.files) == 1 or any(name in str(e) for name in ("Beat This", "PhaseIt", "PyTorch")):
                 raise
             print(f"  error: {e}", file=sys.stderr)
             failed.append(path)

@@ -25,6 +25,8 @@ MCP has no way to send a file to a server, so bejeweled exchanges paths. The ser
 
 `download_festival` and `separate_song` always write a `.stem.mp4`, whatever `format` the config sets. Everything else, the codec, the palette, the title markers and the count-in, follows the config.
 
+Set `analyze` to `true` on either tool to add a grid and section tags when writing. Pass `beat_model`, `decoder` and `repair_gaps` as under [beat trackers](analyze.md#beat-trackers). Existing files keep their tags unless you set `overwrite`.
+
 ## Repeated calls
 For `fission-small`, set `quality` to `fast` for shorter crossfades or `mixture_consistency` to `true` to share the residual equally between stems.
 

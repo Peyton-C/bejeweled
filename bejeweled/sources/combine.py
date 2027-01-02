@@ -219,6 +219,11 @@ class Graft:
     only_clean: list[Window]  # differences left as they were
 
     @property
+    def places(self) -> str:
+        count = len(self.windows)
+        return "1 place" if count == 1 else f"{count} places"
+
+    @property
     def seconds(self) -> float:
         """How much of the stem was replaced, with what is taken either side."""
         return sum(w.end - w.start + PRE_SECONDS + POST_SECONDS for w in self.windows)

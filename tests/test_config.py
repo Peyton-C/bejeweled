@@ -78,3 +78,14 @@ def test_per_source_setting_beats_the_old_global_one():
 ])
 def test_backgrounds_accept_one_or_many(backgrounds, expected):
     assert config.backgrounds_list(backgrounds) == expected
+
+
+def test_release_defaults_match_empty_config():
+    import tomllib
+    from bejeweled import jobs
+
+    cfg = tomllib.loads(config.TEMPLATE)
+    assert jobs.separation_options(cfg) == jobs.separation_options({}) == ("roformer", None, None, False)
+    assert jobs.beat_options(cfg) == jobs.beat_options({}) == {
+        "beat_model": "beat-this", "decoder": "auto", "repair_gaps": False}
+    assert cfg["analyze"]["on_write"] is False

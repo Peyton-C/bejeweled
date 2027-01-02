@@ -12,7 +12,7 @@ The marker belongs to the source, not to the output format. Each source declares
 
 A source that fetched the audio itself marks titles by default. A source reading audio the user supplied does not, because they know what it is, but the marker is still there to switch on: someone converting their Engine DJ stems may well want that recorded.
 
-Separating counts as bejeweled producing the audio. The song was the user's, but the stems are a separation and must not pass for real stems, so `separate` marks by default. Each separator has its own letters, since two separators' stems of one song differ as much as two platforms' mixes: `RF` for roformer, `HY` for hybrid, `DE` for demucs. The input follows: `(RF)` from stereo, `(RF SR)` from surround, `(RF AT)` from Atmos. A marker names the input, never the output, and avoids wording that suggests generative AI.
+Separating counts as bejeweled producing the audio. The song was the user's, but the stems are a separation and must not pass for real stems, so `separate` marks by default. Each separator has its own letters, since two separators' stems of one song differ as much as two platforms' mixes: `RF` for roformer, `HY` for hybrid, `DE` for demucs, `SFS` for Stem Fission Small and `SFL` for Stem Fission Large. The input follows: `(RF)` from stereo, `(RF SR)` from surround, `(RF AT)` from Atmos. A marker names the input, never the output, and avoids wording that suggests generative AI.
 
 A graft is mostly real stems with separated audio added, so its marker is the separator's letters after a plus, joined to any marker the stems already carried: `(+RF)`, or `(FN +RF)` for Festival stems. The plus keeps it apart from a full separation of the same song.
 
@@ -77,7 +77,7 @@ The two axes are deliberately asymmetric. Sources keep multiplying, and each arr
 
 `engine` is the one output that is not a file on its own. Engine's stems are a sidecar to a track in a library, so `engine.py` owns the library and its database while `writers/engine_stem.py` only makes the audio, and `jobs.py` puts the two together.
 
-`analyze` is neither a source nor a writer. It works on a stem file already written, of any origin, and only rewrites its tags, delegating beat grids (`pcmusic.tracking`, `pcmusic.gridfit`), Apple Music lyrics and sections (`pcmusic.lyrics`, `pcmusic.sections`), audio structure fallback (`pcmusic.structure`), Serato and MP4 tags (`pcmusic.serato`, `pcmusic.mp4tags`), and Mixxx library writes (`pcmusic.mixxx`, configured through `mixxx.py`) to `pcmusic`. Beat This and allin1 need torch, so they use the `grid` extra (`pcmusic[grid]`) and are imported only when needed.
+`analyze` is neither a source nor a writer. It works on a stem file already written, of any origin, and only rewrites its tags, delegating beat grids (`pcmusic.tracking`, `pcmusic.gridfit`), Apple Music lyrics and sections (`pcmusic.lyrics`, `pcmusic.sections`), audio structure fallback (`pcmusic.structure`), Serato and MP4 tags (`pcmusic.serato`, `pcmusic.mp4tags`), and Mixxx library writes (`pcmusic.mixxx`, configured through `mixxx.py`) to `pcmusic`. Beat This uses the `grid` extra and PhaseIt uses the `phaseit` extra on Python 3.12. Both bring torch, which allin1 also uses. Import them only when needed.
 
 `detect` is also read-only and sits beside `analyze` in `jobs.py`: it dispatches stem files, loose pairs, muxed stream pairs and standalone stems to `pcmusic.provenance` without modifying input files, shared by the CLI and the MCP server.
 

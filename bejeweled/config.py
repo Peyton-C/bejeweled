@@ -99,10 +99,18 @@ provenance = "none"
 
 [analyze]
 # Give every stem file bejeweled writes a beat grid and section cues, as
-# `bejeweled analyze` does. Needs bejeweled installed with the grid extra.
+# `bejeweled analyze` does. Install the extra for your tracker.
 on_write = false
 
-# Beat This's and allin1's device: cpu, cuda or mps.
+# Beat This uses the grid extra. PhaseIt uses the phaseit extra on Python 3.12.
+beat_model = "beat-this"
+
+# With beat_model = "phaseit", use "constant" to keep one tempo throughout.
+# decoder = "auto"
+# Fill likely missed beats between segments, only with PhaseIt and "auto".
+# repair_gaps = false
+
+# Device for beat tracking and allin1, cpu, cuda or mps.
 # device = "cpu"
 
 # allin1 model for section cues from the audio when a stem file has no matching

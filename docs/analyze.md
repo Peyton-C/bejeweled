@@ -8,12 +8,32 @@ bejeweled analyze ~/Music/Stems/*.stem.mp4 --mixxx
 bejeweled festival rip "Kill Bill" --analyze
 ```
 
-The grid needs Beat This, which brings PyTorch, so it is an extra and not installed with bejeweled. `rip`, `separate`, `combine` and `convert` take `--analyze` to analyse what they write, or set `on_write = true` under `[analyze]` to always do it.
+Both beat trackers bring PyTorch, so bejeweled only installs them when asked. `rip`, `separate`, `combine` and `convert` take `--analyze` to analyse what they write, or set `on_write = true` under `[analyze]` to always do it.
+
+## Beat trackers
+Beat This is the default. PhaseIt tracks the mix alone and needs Python 3.12. bejeweled downloads the weights on first use.
+
+```sh
+uv sync --python 3.12 --extra phaseit
+bejeweled analyze track.stem.mp4 --beat-model phaseit --decoder constant
+bejeweled analyze track.stem.mp4 --beat-model phaseit --repair-gaps
+```
+
+Add `--extra grid` to the same install command to keep both trackers. The same options work with `--analyze` when writing a file.
+
+| Option | Under `[analyze]` | Effect |
+| --- | --- | --- |
+| `--beat-model` | `beat_model` | `beat-this` (default) or `phaseit` |
+| `--decoder auto` | `decoder = "auto"` | PhaseIt follows tempo changes but can miss a beat between segments |
+| `--decoder constant` | `decoder = "constant"` | PhaseIt keeps one tempo throughout, even where the song drifts |
+| `--repair-gaps` | `repair_gaps = true` | Fill likely missed beats between segments in PhaseIt auto. Check the joins by ear, a pause can be intentional |
+
+Gap repair is off by default. Pass `--no-repair-gaps` to turn it off for one run.
 
 ## Beat grid
-bejeweled tracks the beats in the mixdown with Beat This and fits them to one tempo from the first bar line, with a tempo change wherever a passage jumps to a steady tempo of its own, such as the outro of bad guy. The BPM tag is updated to match.
+By default bejeweled tracks the beats in the mixdown with Beat This and fits them to one tempo from the first bar line, with a tempo change wherever a passage jumps to a steady tempo of its own, such as the outro of bad guy. The BPM tag is updated to match.
 
-In a stem file bejeweled also tracks the song without its vocal, and keeps that grid where it fits the beats clearly better and counts the same tempo. A voice can pull Beat This off the pulse of a sparse song, such as a ballad of piano and voice. bejeweled says when it used it.
+With Beat This on a stem file, bejeweled also tracks the song without its vocal, and keeps that grid where it fits the beats clearly better and counts the same tempo. A voice can pull Beat This off the pulse of a sparse song, such as a ballad of piano and voice. bejeweled says when it used it.
 
 Where the music drifts or slows instead, a band playing without a click, or an outro slowing to a stop as Good Luck, Babe!'s does, the grid follows it, with a marker wherever the tempo moves. bejeweled prints where it follows. A song that holds its tempo keeps a single one, which is what sync works best with. Through a stretch the grid follows, Mixxx's BPM display moves, and sync moves with it.
 
@@ -30,12 +50,12 @@ Beat This counts half-time hip-hop at its slow pulse, 70 for Ni**as In Paris and
 bejeweled analyze "Like That.stem.mp4" --double --mixxx
 ```
 
-The grid keeps its downbeats, and doubling puts a beat exactly halfway between each two, so it is as tight as before. Analysing the song again without the flag goes back to Beat This's count.
+The grid keeps its downbeats, and doubling puts a beat exactly halfway between each two, so it is as tight as before. Analysing the song again without the flag goes back to the tracker's count.
 
 ## Sections
 Sections come from Apple Music's lyrics, as OutOfTheWoods saves them. Point `folder` under `[lyrics]` at where it saves them, and bejeweled finds a song's lyrics by its artist and title, ignoring any title marker. Pass `--lyrics` to give one file's directly.
 
-When a stem file has no matching lyrics, or its lyrics are timed to another edit such as a Festival cut or an extended mix, bejeweled falls back to predicting sections from the four stems with allin1's model. Pass `--audio-sections` to use the audio even when lyrics exist, or `--no-audio-sections` to use lyrics only. By default bejeweled runs allin1's 8-fold `harmonix-all` ensemble, downloading its checkpoints on first use; set `structure_model = "harmonix-fold0"` under `[analyze]` for a faster single fold. Audio section detection uses PyTorch from the `grid` extra and needs no separate allin1, natten or madmom install.
+When a stem file has no matching lyrics, or its lyrics are timed to another edit such as a Festival cut or an extended mix, bejeweled falls back to predicting sections from the four stems with allin1's model. Pass `--audio-sections` to use the audio even when lyrics exist, or `--no-audio-sections` to use lyrics only. By default bejeweled runs allin1's 8-fold `harmonix-all` ensemble, downloading its checkpoints on first use; set `structure_model = "harmonix-fold0"` under `[analyze]` for a faster single fold. Audio section detection uses PyTorch from either tracker and needs no separate allin1, natten or madmom install.
 
 Section cues go on hotcues 9 to 32 in Mixxx's library, written with `--mixxx`, so hotcues 1 to 8, the ones skins and controllers show, stay free for your own. They are not written into the file as cues, since Mixxx imports a file's cues onto 1 to 8, and a section cue an earlier bejeweled put in a file is taken out of it. The sections and the lyrics go into the file in atoms of their own, for other software to read.
 

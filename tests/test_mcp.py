@@ -72,6 +72,11 @@ def test_tools_are_listed_with_schemas(talk):
     tools = {t["name"]: t for t in reply["result"]["tools"]}
     assert set(tools) == {"search_festival", "download_festival", "separate_song",
                           "detect_provenance"}
+    for name in ("download_festival", "separate_song"):
+        props = tools[name]["inputSchema"]["properties"]
+        assert props["beat_model"]["enum"] == ["beat-this", "phaseit"]
+        assert props["decoder"]["enum"] == ["auto", "constant"]
+        assert props["repair_gaps"]["type"] == "boolean"
     assert tools["download_festival"]["inputSchema"]["required"] == ["id"]
     assert tools["detect_provenance"]["inputSchema"]["required"] == ["paths"]
 
@@ -108,13 +113,15 @@ def test_a_downloaded_track_is_found_and_not_fetched_again(talk, tmp_path, monke
 
 
 def test_download_writes_into_the_servers_folder_and_reports_progress(talk, tmp_path, monkeypatch):
-    def rip(track, out_dir, cfg, fmt, progress, provenance=None):
+    def rip(track, out_dir, cfg, fmt, progress, provenance=None, analyze=None):
+        analysis.append((analyze, cfg.get("analyze", {}).get("beat_model")))
         assert (out_dir, fmt, provenance) == (str(tmp_path), "ni-stem", "none")
         if progress:
             for done in (10, 10, 50, 100):
                 progress(done, 100)
         return jobs.Written(str(tmp_path / "x.stem.mp4"),
                             StemSet(title="Kill Bill (FN)", stems=[], extra={"countin": None}))
+    analysis = []
     checked = []
 
     def check_prov(path, mode, cfg):
@@ -124,7 +131,8 @@ def test_download_writes_into_the_servers_folder_and_reports_progress(talk, tmp_
     monkeypatch.setattr(jobs, "rip_festival", rip)
     monkeypatch.setattr(jobs, "check_festival_provenance", check_prov)
 
-    messages = talk(call("download_festival", {"id": "a1"}, progressToken="tok"))
+    args = {"id": "a1", "analyze": True, "beat_model": "phaseit"}
+    messages = talk(call("download_festival", args, progressToken="tok"))
     got, failed = result(messages)
     assert not failed
     assert got["path"] == str(tmp_path / "x.stem.mp4")
@@ -143,6 +151,7 @@ def test_download_writes_into_the_servers_folder_and_reports_progress(talk, tmp_
     got_none, failed = result(talk(call("download_festival", {"id": "a1", "provenance": "none"})))
     assert not failed and "provenance" not in got_none
     assert len(checked) == 1
+    assert analysis == [(True, "phaseit"), (None, None)]
 
     err_text, failed = result(talk(call("download_festival", {"id": "a1", "provenance": "bogus"})))
     assert failed and "unknown provenance mode" in err_text
@@ -232,3 +241,25 @@ def test_fast_mixture_reuse(talk, tmp_path, fake_fission):
     assert result(talk(call("separate_song", args)))[0]["already_separated"]
     message, failed = result(talk(call("separate_song", dict(args, mixture_consistency=False))))
     assert failed and "overwrite" in message
+
+
+def test_separation_analysis_overrides(talk, tmp_path, monkeypatch):
+    (tmp_path / "none.toml").write_text(
+        '[analyze]\non_write = true\nbeat_model = "phaseit"\nrepair_gaps = true\n'
+        '[separate]\nseparator = "fission-small"\nquality = "fast"\n')
+    monkeypatch.setattr(jobs, "separated_output", lambda *a: str(tmp_path / "song.stem.mp4"))
+
+    def separate(path, out_dir, cfg, **options):
+        assert options["separator"] == "roformer"
+        assert options["quality"] is None
+        assert cfg["analyze"] == dict(on_write=True, beat_model="phaseit",
+                                      decoder="constant", repair_gaps=False)
+        return jobs.Written("song.stem.mp4", StemSet(title="Song", stems=[],
+                            extra={"separator": "roformer", "layout": "stereo"}))
+
+    monkeypatch.setattr(jobs, "separate_file", separate)
+    args = dict(path="song.wav", separator="roformer", decoder="constant")
+    output, failed = result(talk(call("separate_song", args)))
+    assert not failed, output
+    for invalid in (dict(repair_gaps=True), dict(analyze=False), dict(analyze="true")):
+        assert result(talk(call("separate_song", dict(args, **invalid))))[1]

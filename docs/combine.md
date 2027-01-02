@@ -16,7 +16,7 @@ Real stems sometimes exist only for the clean edit of a song. bejeweled takes th
 
 The first argument is the clean stems, as a `.stem.mp4` or a folder of stems, and the second is the explicit song as an ordinary mixed file. Neither is written to. Use the best copy of the explicit release you have, since the grafted words are only as good as it is.
 
-bejeweled finds the offset between the two itself, so they need not start together. They do need to be the same recording at the same speed and arrangement, and bejeweled refuses a pair that drifts apart rather than grafting out of step.
+bejeweled needs at least three matching ten-second passages to line up the vocals. The recordings can start at different times but must keep the same speed and arrangement.
 
 bejeweled lists each graft. Listen to those places with the vocal soloed, differences between the real and separated vocals can trigger a graft even where the words are the same.
 

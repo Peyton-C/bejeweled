@@ -241,7 +241,7 @@ def test_the_job_writes_a_marked_stem_file_and_cleans_up(stem_files, fake_separa
     written = jobs.graft_file(stem_files["folder"], stem_files["donor"], str(out), {},
                               title="Explicit Song")
     assert os.path.basename(written.path) == "Explicit Song (+RF).stem.mp4"
-    assert written.stem_set.comment.endswith("vocals grafted in 1 places from a separator")
+    assert written.stem_set.comment.endswith("vocals grafted in 1 place from a separator")
     assert os.listdir(out) == ["Explicit Song (+RF).stem.mp4"]
     # The folder of stems it read is as it was
     assert sorted(os.listdir(stem_files["folder"])) == [

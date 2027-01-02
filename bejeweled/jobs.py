@@ -20,6 +20,8 @@ from pcmusic.stems import Stem, StemSet
 from . import __version__, config, fission
 from .writers import engine_stem, ni_stem
 
+BEAT_MODELS = ("beat-this", "phaseit")
+DECODERS = ("auto", "constant")
 FORMATS = ("ni-stem", "engine", "files")
 PROVENANCE_MODES = ("excerpt", "full", "none")
 FESTIVAL_PROVENANCE_START = 20.0
@@ -119,6 +121,51 @@ class Analyzed:
     mixxx: dict | None = None
 
 
+def beat_options(cfg: dict, beat_model: str | None = None, decoder: str | None = None,
+                 repair_gaps: bool | None = None) -> dict:
+    """An explicit tracker or decoder can supersede incompatible saved defaults."""
+    saved = cfg.get("analyze", {})
+    model = saved.get("beat_model", "beat-this") if beat_model is None else beat_model
+    if model not in BEAT_MODELS:
+        raise ValueError("beat_model must be beat-this or phaseit")
+    if repair_gaps is None and (beat_model == "beat-this" or decoder == "constant"):
+        repair_gaps = False
+    if decoder is None:
+        decoder = "auto" if beat_model == "beat-this" else saved.get("decoder", "auto")
+    if decoder not in DECODERS:
+        raise ValueError("decoder must be auto or constant")
+    if repair_gaps is None:
+        repair_gaps = saved.get("repair_gaps", False)
+    if not isinstance(repair_gaps, bool):
+        raise ValueError("repair_gaps must be a boolean")
+    if model != "phaseit" and (decoder != "auto" or repair_gaps):
+        raise ValueError("constant decoding and gap repair require PhaseIt")
+    if decoder != "auto" and repair_gaps:
+        raise ValueError("gap repair requires PhaseIt with the auto decoder")
+    return dict(beat_model=model, decoder=decoder, repair_gaps=repair_gaps)
+
+
+def analysis_config(cfg: dict, args: dict) -> dict:
+    """Share per-call analysis overrides across all writers without changing the config."""
+    enabled = args.get("analyze")
+    if enabled is None:
+        enabled = cfg.get("analyze", {}).get("on_write", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("analyze must be a boolean")
+    options = {key: args.get(key) for key in ("beat_model", "decoder", "repair_gaps")}
+    if not enabled:
+        if any(value is not None for value in options.values()):
+            raise ValueError("beat options require analysis on write, pass --analyze")
+        return cfg
+    settings = {**cfg.get("analyze", {}), **beat_options(cfg, **options)}
+    return {**cfg, "analyze": settings}
+
+
+# Writers encode in parallel. The first analysis can download weights, and
+# pcmusic redirects process-wide stdout while the tracker runs.
+_analysis_lock = threading.Lock()
+
+
 def after_write(stem_set: StemSet, out_path: str, cfg: dict, analyze: bool | None) -> None:
     """Analyse a stem file just written, when asked to or the config says to.
 
@@ -128,20 +175,22 @@ def after_write(stem_set: StemSet, out_path: str, cfg: dict, analyze: bool | Non
     if analyze is None:
         analyze = cfg.get("analyze", {}).get("on_write", False)
     if analyze:
-        stem_set.extra["analysis"] = analyze_file(out_path, cfg, mixxx=False)
+        with _analysis_lock:
+            stem_set.extra["analysis"] = analyze_file(out_path, cfg, mixxx=False)
 
 
 def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None = None,
                  sections: bool = True, audio_sections: bool | None = None,
-                 structure_model: str | None = None, mixxx: bool | None = None,
-                 mixxx_library: str | None = None, replace_grid: bool = False,
+                 beat_model: str | None = None, decoder: str | None = None,
+                 repair_gaps: bool | None = None, structure_model: str | None = None,
+                 mixxx: bool | None = None, mixxx_library: str | None = None, replace_grid: bool = False,
                  replace_cues: bool = False, tempo: float | None = None,
                  phrases: bool = False, device: str | None = None) -> Analyzed:
     """Give an MP4 a beat grid as Serato tags, and with `mixxx` write it and the song's
     section cues into Mixxx's library.
 
-    The grid is Beat This's, fitted to a tempo with changes and following the music
-    where it drifts, doubled or halved by `tempo`. Sections come from Apple Music's
+    The grid follows tempo changes and drift unless decoding at a constant
+    tempo. Pass `tempo` to double or halve the count. Sections come from Apple Music's
     lyrics (`lyrics` or the match in the configured folder), falling back to audio
     structure analysis on a stem file when no matching lyrics exist unless
     `audio_sections` is False, or using audio directly when `audio_sections` is True.
@@ -164,6 +213,9 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
     if lyrics and audio_sections is True:
         raise ValueError("pass either lyrics or audio_sections, not both")
 
+    if grid:
+        options = beat_options(cfg, beat_model, decoder, repair_gaps)
+
     mixxx_cfg = cfg.get("mixxx", {})
     if mixxx is None:
         mixxx = mixxx_cfg.get("write", False)
@@ -182,7 +234,9 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
 
     if grid:
         try:
-            found = tracking.analyze(path, device=analyze_device, ffmpeg=ffmpeg)
+            found = tracking.analyze(path, device=analyze_device, ffmpeg=ffmpeg,
+                                     model=options["beat_model"], decoder=options["decoder"],
+                                     repair_gaps=options["repair_gaps"])
             result.grid, result.downbeat_found = found.grid, found.downbeat_found
             result.off_grid = found.off_grid
             result.drift = found.drift
@@ -195,7 +249,10 @@ def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None 
         except ValueError as e:
             result.grid_error = str(e)
         except RuntimeError as e:
-            if "Beat This" in str(e):
+            if "PhaseIt needs" in str(e):
+                raise RuntimeError("PhaseIt needs Python 3.12, run uv sync --python 3.12 "
+                                   "--extra phaseit") from e
+            if "Beat This" in str(e) or "PhaseIt" in str(e):
                 raise
             result.grid_error = str(e)
 
@@ -1505,7 +1562,7 @@ def graft_file(stems: str, mix: str, out_dir: str, cfg: dict, *, title: str | No
     stem_set.title = (combine.mark_title(named, marker, carry_from=clean.title) if named
                       else combine.mark_title(clean.title, marker))
     report = stem_set.extra["graft"]
-    stem_set.source = (f"{report.stem.lower()} grafted in {len(report.windows)} places "
+    stem_set.source = (f"{report.stem.lower()} grafted in {report.places} "
                        f"from {donor.source}")
     if cfg.get("metadata", {}).get("write_comment", True):
         stem_set.comment = stem_set.describe_source(f"bejeweled {__version__}")

@@ -236,3 +236,68 @@ def test_analyze_only_takes_mp4s(tmp_path):
     flac.write_bytes(b"")
     with pytest.raises(ValueError):
         jobs.analyze_file(str(flac), {})
+
+
+@pytest.mark.parametrize("args, expected", [
+    ([], ("beat-this", "auto", False)),
+    (["--beat-model", "phaseit", "--repair-gaps"], ("phaseit", "auto", True)),
+    (["--beat-model", "phaseit", "--decoder", "constant"], ("phaseit", "constant", False)),
+])
+def test_cli_beat_tracker(song, monkeypatch, args, expected):
+    calls = []
+
+    def track(path, *, model, decoder, repair_gaps, device, ffmpeg):
+        calls.append((model, decoder, repair_gaps))
+        return _fit(Grid(120, 0.5))
+
+    monkeypatch.setattr(cli.config, "load", lambda: {})
+    monkeypatch.setattr(tracking, "analyze", track)
+    assert cli.main(["analyze", song, "--no-sections", *args]) == 0
+    assert calls == [expected]
+    assert serato.BEATGRID in mp4tags.read_freeform(song, serato.MEAN)
+
+
+def test_phaseit_after_write(song, monkeypatch):
+    from pcmusic.stems import StemSet
+
+    saved = {"analyze": {"on_write": True, "beat_model": "phaseit", "repair_gaps": True},
+             "mixxx": {"write": True}}
+    calls = []
+
+    def track(path, **kwargs):
+        calls.append(kwargs)
+        return _fit(Grid(120, 0.5))
+
+    monkeypatch.setattr(tracking, "analyze", track)
+    stems = StemSet(title="Song", stems=[])
+    for override in ({}, {"decoder": "constant"}, {"beat_model": "beat-this"},
+                     {"repair_gaps": False}):
+        jobs.after_write(stems, song, jobs.analysis_config(saved, override), None)
+    assert [(c["model"], c["decoder"], c["repair_gaps"]) for c in calls] == [
+        ("phaseit", "auto", True), ("phaseit", "constant", False),
+        ("beat-this", "auto", False), ("phaseit", "auto", False)]
+    assert saved["analyze"]["repair_gaps"] is True
+    assert stems.extra["analysis"].mixxx is None
+
+
+@pytest.mark.parametrize("options", [
+    {"beat_model": "other"}, {"decoder": "other"}, {"decoder": "constant"},
+    {"repair_gaps": True}, {"beat_model": "phaseit", "repair_gaps": "false"},
+    {"beat_model": "phaseit", "decoder": "constant", "repair_gaps": True},
+])
+def test_invalid_tracker_settings(song, options):
+    with pytest.raises(ValueError):
+        jobs.analyze_file(song, {"analyze": options})
+    assert serato.BEATGRID not in mp4tags.read_freeform(song, serato.MEAN)
+
+
+def test_missing_phaseit_is_an_error(song, monkeypatch, capsys):
+    def missing(*args, **kwargs):
+        raise RuntimeError("PhaseIt needs pcmusic[phaseit] on Python 3.12")
+
+    monkeypatch.setattr(tracking, "analyze", missing)
+    monkeypatch.setattr(cli.config, "load", lambda: {})
+    assert cli.main(["analyze", song, "--beat-model", "phaseit"]) == 1
+    assert "PhaseIt" in capsys.readouterr().err
+    assert cli.main(["analyze", song, "--no-grid", "--beat-model", "phaseit"]) == 1
+    assert "--no-grid" in capsys.readouterr().err

@@ -13,18 +13,21 @@ brew install uv ffmpeg          # macOS
 ```sh
 git clone https://github.com/Peyton-C/bejeweled.git
 cd bejeweled
-uv run bejeweled --help
+uv sync
+source .venv/bin/activate
+bejeweled --help
 ```
 
 FFmpeg is taken from your `PATH`. Set `BEJEWELED_FFMPEG` to override it.
 
-`bejeweled analyze` needs PyTorch and Beat This, installed with `uv sync --extra grid`, see [Beat grids and sections](docs/analyze.md).
+For [beat grids](docs/analyze.md), install Beat This with `uv sync --extra grid` or PhaseIt with `uv sync --python 3.12 --extra phaseit`.
 
-`bejeweled separate` and `bejeweled combine` use a separately installed separator, see [Separation](docs/separate.md).
+`bejeweled separate` and `bejeweled combine` use RoFormer by default. [Install a separator](docs/separate.md) before running either command.
 
 ## Use
 ```sh
 bejeweled separate "Song.flac"                      # split any song into stems
+bejeweled separate "Song.flac" --separator fission-small
 bejeweled separate "Song (Atmos).wav"               # a surround or Atmos render
 
 bejeweled combine graft "Clean.stem.mp4" "Explicit.flac"   # explicit vocal into clean stems

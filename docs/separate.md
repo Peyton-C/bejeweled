@@ -24,7 +24,7 @@ A folder is read one level deep. In a batch, bejeweled keeps Stem Fission or RoF
 | `hybrid` | a RoFormer vocal model for vocals, demucs `htdemucs_ft` on what is left | audio-separator and demucs |
 | `demucs` | demucs `htdemucs` | demucs |
 
-Choose with `--separator`, or `separator` under `[separate]` in the config.
+bejeweled defaults to RoFormer for more predictable DJ mutes. Stem Fission can isolate a part more cleanly but may put bass in Drums. Choose with `--separator`, or `separator` under `[separate]` in the config.
 
 ## Stem Fission
 Small estimates all four stems together, so their sum can differ from the mix. Large separates vocals, drums and bass individually and leaves the rest in Other. It takes considerably longer.

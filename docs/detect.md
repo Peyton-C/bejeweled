@@ -54,6 +54,8 @@ Repeat `--reference` to score the same candidate against more than one mix, such
 When `festival rip`, `combine`, or `convert` (from a folder) writes a `.stem.mp4` with provenance checking enabled, bejeweled stores a compact JSON summary in the file's `bejeweled:provenance` MP4 freeform tag, recording the verdict, reason codes, scope, whether the stems or the inputs were checked, and the bejeweled, pcmusic and estimator versions. Pass `--write` to `bejeweled detect` to write the same tag to an existing MP4 file, set `write_provenance = false` under `[metadata]` in the config to disable writing it, and run `bejeweled info` to view it.
 
 ## JSON output
+pcmusic 0.2.0 also checks phase agreement without weighting louder sounds more heavily. The `pa_unw` and `pa_wk_unw` measurements can reveal separation in quiet sounds. Run `detect` again to check an older verdict.
+
 Pass `--json` to emit the versioned `pcmusic.provenance` report directly, the same payload the MCP server's `detect_provenance` tool returns. Unmeasured numbers are emitted as `null`, never `NaN` or `Infinity`. When several references are given, the output is an object with a `results` list holding one report per reference.
 
 ## Limitations
