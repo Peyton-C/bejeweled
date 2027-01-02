@@ -13,6 +13,7 @@ from pcmusic.mixxx import (
     beats_blob,
     is_running,
     read_beats,
+    read_grid,
     same_beats,
 )
 
@@ -27,6 +28,9 @@ def find_database(explicit: str | None = None, cfg: dict | None = None) -> str:
     except MixxxError:
         if given:
             raise
+        flatpak = os.path.expanduser("~/.var/app/org.mixxx.Mixxx/.mixxx/mixxxdb.sqlite")
+        if os.path.isfile(flatpak):
+            return flatpak
         raise MixxxError(
             "no Mixxx library found. Pass --mixxx-library, or set library under "
             "[mixxx] in the config, to mixxxdb.sqlite or the folder holding it."

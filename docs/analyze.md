@@ -43,6 +43,8 @@ Mixxx draws every bar as four beats. A song in another meter keeps its beats, bu
 
 bejeweled locks the BPM, so Mixxx keeps the grid instead of analysing the track again over it.
 
+To reuse a grid and cues from another render, see [Mixxx migration](migrate.md).
+
 ## Double and half time
 Beat This counts half-time hip-hop at its slow pulse, 70 for Ni**as In Paris and 81 for Like That, where most DJ software and BPM sites count 140 and 162. Neither is wrong, and no tempo range can choose for you: a piano ballad at 69 is right at 69. Pass `--double` or `--half` for a song you count the other way.
 

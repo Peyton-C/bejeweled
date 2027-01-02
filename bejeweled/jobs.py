@@ -1779,3 +1779,9 @@ def assemble_file(out_dir: str, cfg: dict, *, mix: str | None = None,
     if not os.listdir(work):
         os.rmdir(work)
     return Written(out_path, stem_set, engine_stems)
+
+
+def migrate(source, target, cfg, **options):
+    """Copy Mixxx preparation between verified renders."""
+    from .migrate import migrate as run
+    return run(source, target, cfg, **options)

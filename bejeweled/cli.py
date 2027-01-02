@@ -238,6 +238,16 @@ def build_parser() -> argparse.ArgumentParser:
                       help="replace hotcues 9 to 32 in Mixxx's library that bejeweled did "
                            "not set, which are otherwise kept")
 
+    mig = sub.add_parser("migrate", help="copy Mixxx cues and grids between renders")
+    mig.add_argument("source", help="original track or folder of .stem.mp4 files")
+    mig.add_argument("target", help="new track or matching folder, already imported in Mixxx")
+    mig.add_argument("--mixxx-library", help="mixxxdb.sqlite or its folder")
+    mig.add_argument("--dry-run", action="store_true", help="check matches without writing")
+    mig.add_argument("--no-cues", action="store_true", help="copy only the grid")
+    mig.add_argument("--no-grid", action="store_true", help="copy only cues and loops")
+    mig.add_argument("--replace-cues", action="store_true", help="replace occupied cue slots")
+    mig.add_argument("--replace-grid", action="store_true", help="replace an existing or locked grid")
+
     p_det = sub.add_parser("detect", help="check whether stems come from source separation")
     p_det.add_argument("files", nargs="+", metavar="file",
                        help="a .stem.mp4, a single stem with --reference, or two loose stems")
@@ -289,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         handler = {
             "separate": _separate, "convert": _convert, "analyze": _analyze, "detect": _detect,
+            "migrate": _migrate,
             "recolor": _recolor, "palette": _palette, "info": _info, "config": _config, "mcp": _mcp,
         }[args.command]
 
@@ -799,6 +810,28 @@ def _convert_one(target, args, cfg, *, parallel_ni: bool = True):
                 jobs.write_provenance_tag(out_path, prov, subject="stems", scope=prov_mode)
         stems = finish_engine(out_path)
     return jobs.Written(out_path, stem_set, stems), True
+
+
+def _migrate(args):
+    results, backup = jobs.migrate(
+        args.source, args.target, config.load(), database=args.mixxx_library,
+        dry_run=args.dry_run, cues=not args.no_cues, grid=not args.no_grid,
+        replace_cues=args.replace_cues, replace_grid=args.replace_grid)
+    if backup:
+        print(f"backup {backup}")
+    action = "would copy" if args.dry_run else "copied"
+    for row in results:
+        if row.error:
+            print(f"skipped {row.source}: {row.error}", file=sys.stderr)
+        else:
+            grid = {"none": "no grid to copy" if not args.no_grid else "grid disabled",
+                    "copy": f"{action} grid", "kept": "kept grid"}[row.grid]
+            print(f"{row.source.name} -> {row.target.name} ({row.offset:+.6f}s), "
+                  f"{action} {row.cues} cues, kept {row.kept}, {grid}")
+    skipped = sum(bool(row.error) for row in results)
+    if len(results) > 1:
+        print(f"{len(results)} tracks, {skipped} skipped")
+    return int(bool(skipped))
 
 
 def _analyze(args) -> int:

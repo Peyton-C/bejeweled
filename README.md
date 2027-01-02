@@ -44,6 +44,7 @@ bejeweled detect vocal.wav inst.wav --reference mix.flac   # check a loose stem 
 bejeweled detect track.stem.mp4 --write             # store the provenance verdict in the file
 
 bejeweled analyze track.stem.mp4     # beat grid and section cues, for Mixxx
+bejeweled migrate "Song (RF).stem.mp4" "Song (SFS).stem.mp4" --dry-run
 bejeweled info track.stem.mp4        # show metadata and stored provenance
 bejeweled recolor *.stem.mp4 --palette vivid-dark   # restyle stem colours in place
 
@@ -70,6 +71,7 @@ Each source is its own subcommand, so `bejeweled festival --help` lists what Fes
 | [Fortnite Festival](docs/festival.md) | Ripping tracks, the metadata Festival provides, count-in removal and automatic provenance checks |
 | [Separation detection](docs/detect.md) | Detecting source-separated stems and localized grafts or samples across stem files, loose or muxed pairs and standalone stems, plus stored provenance metadata |
 | [Beat grids and sections](docs/analyze.md) | Beat grids that follow tempo changes and drift, section cues from Apple Music lyrics or allin1 audio analysis, and Mixxx library writes |
+| [Mixxx migration](docs/migrate.md) | Copying cues, loops and grids between tracks or folders |
 | [Native Instruments stems](docs/ni.md) | `.stem.mp4` layout, multitrack folders, codecs, colour palettes, `recolor`, metadata and atom internals |
 | [Engine DJ](docs/engine.md) | Adding a song to an Engine DJ library with its stems, and what a `.stems` file contains |
 | [MCP server](docs/mcp.md) | Running bejeweled as a server for an agent, and the tools it offers |
