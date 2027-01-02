@@ -301,3 +301,84 @@ def test_missing_phaseit_is_an_error(song, monkeypatch, capsys):
     assert "PhaseIt" in capsys.readouterr().err
     assert cli.main(["analyze", song, "--no-grid", "--beat-model", "phaseit"]) == 1
     assert "--no-grid" in capsys.readouterr().err
+
+
+@pytest.fixture
+def import_db(song, tmp_path, monkeypatch):
+    path = _make_mixxx_db(tmp_path, song)
+    monkeypatch.setattr(pcm_mixxx, "is_running", lambda: False)
+    monkeypatch.setattr(mixxx, "backup_dir", lambda: str(tmp_path / "backups"))
+    monkeypatch.setattr(cli.config, "load", lambda: {"mixxx": {"library": path}})
+    monkeypatch.setattr(tracking, "analyze", lambda *a, **kw: pytest.fail("ran beat tracker"))
+    db = sqlite3.connect(path)
+    yield db
+    db.close()
+
+
+def _tag_sections(song):
+    from pcmusic import sections
+    cues = [sections.SectionCue("Verse 1", 2.5, "#32BE44", "Verse")]
+    mp4tags.write_tags(song, mean=jobs.BEJEWELED_MEAN, freeform={
+        jobs.SECTIONS_TAG: sections.sections_tag(cues, 10, True)})
+
+
+def test_import_latest_history_and_sections(song, import_db, tmp_path):
+    from pathlib import Path
+
+    old, new = (serato.grid_tag(Grid(bpm, .5)) for bpm in (100, 125))
+    mp4tags.write_tags(song, mean=serato.MEAN, freeform={serato.BEATGRID: old})
+    mp4tags.write_tags(song, mean=jobs.BEJEWELED_MEAN, freeform={
+        jobs.GRIDS_TAG: "\n".join("".join(t.split()) for t in [old, new])})
+    _tag_sections(song)
+    before = Path(song).read_bytes()
+    assert cli.main(["import", song]) == 0
+    assert import_db.execute("SELECT bpm,bpm_lock FROM library").fetchone() == (125, 1)
+    assert import_db.execute("SELECT hotcue,position,label,color FROM cues").fetchall() == [
+        (8, 220500, "Verse 1", 0x32BE44)]
+    assert Path(song).read_bytes() == before
+    assert (tmp_path / "backups" / "mixxxdb.sqlite").exists()
+
+
+def test_import_protects_locked_grid_and_manual_cues(song, import_db):
+    version, blob = pcm_mixxx.beats_blob(Grid(120, .1), 10, 44100)
+    import_db.execute("UPDATE library SET beats=?, beats_version=?, bpm_lock=1", (blob, version))
+    import_db.executemany("INSERT INTO cues(track_id,type,hotcue,label) VALUES(3,1,?,'mine')",
+                          [(0,), (8,)])
+    import_db.commit()
+    mp4tags.write_tags(song, mean=serato.MEAN, freeform={
+        serato.BEATGRID: serato.grid_tag(Grid(135, .2))})
+    _tag_sections(song)
+    assert cli.main(["import", song]) == 0
+    assert import_db.execute("SELECT beats FROM library").fetchone() == (blob,)
+    assert import_db.execute("SELECT label FROM cues").fetchall() == [("mine",), ("mine",)]
+    assert cli.main(["import", song, "--replace-grid", "--replace-cues"]) == 0
+    assert import_db.execute("SELECT bpm FROM library").fetchone() == (135,)
+    assert import_db.execute("SELECT label FROM cues ORDER BY hotcue").fetchall() == [
+        ("mine",), ("Verse 1",)]
+
+
+def test_import_batch_and_partial_tags(song, import_db, tmp_path, capsys):
+    import shutil
+    empty = str(tmp_path / "empty.mp4")
+    shutil.copy(song, empty)
+    _tag_sections(song)
+    missing = str(tmp_path / "unlisted.mp4")
+    shutil.copy(song, missing)
+    assert cli.main(["import", empty, missing, song]) == 1
+    errors = capsys.readouterr().err
+    assert "no requested grid" in errors and "add " in errors
+    assert import_db.execute("SELECT label FROM cues").fetchall() == [("Verse 1",)]
+    assert import_db.execute("SELECT beats FROM library").fetchone() == (None,)
+
+
+def test_import_invalid_tags_and_loop_conflict(song, import_db, monkeypatch):
+    mp4tags.write_tags(song, mean=jobs.BEJEWELED_MEAN, freeform={jobs.GRIDS_TAG: "broken"})
+    _tag_sections(song)
+    assert cli.main(["import", song]) == 1
+    assert import_db.execute("SELECT count(*) FROM cues").fetchone() == (0,)
+    import_db.execute("INSERT INTO cues(track_id,type,hotcue) VALUES(3,4,8)")
+    import_db.commit()
+    assert cli.main(["import", song, "--no-grid", "--replace-cues"]) == 1
+    assert import_db.execute("SELECT type FROM cues").fetchall() == [(4,)]
+    monkeypatch.setattr(pcm_mixxx, "is_running", lambda: True)
+    assert cli.main(["import", song, "--no-grid"]) == 1

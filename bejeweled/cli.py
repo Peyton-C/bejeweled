@@ -40,6 +40,19 @@ def _add_output_options(parser, with_format=True):
     _add_analyze_flag(parser)
 
 
+def _add_mixxx_options(parser):
+    parser.add_argument("--no-sections", action="store_true", help="add no section cues")
+    parser.add_argument("--no-grid", action="store_true", help="leave the beat grid alone")
+    parser.add_argument("files", nargs="+", help=".stem.mp4 files, or other MP4s")
+    parser.add_argument("--mixxx-library", help="mixxxdb.sqlite, or the folder holding it")
+    parser.add_argument("--replace-grid", action="store_true",
+                        help="replace a grid whose BPM is locked in Mixxx's library, which "
+                             "is otherwise kept")
+    parser.add_argument("--replace-cues", action="store_true",
+                        help="replace hotcues 9 to 32 in Mixxx's library that bejeweled did "
+                             "not set, which are otherwise kept")
+
+
 def _add_beat_options(parser):
     parser.add_argument("--beat-model", choices=jobs.BEAT_MODELS,
                         help="beat tracker (default: beat-this, phaseit needs Python 3.12)")
@@ -207,12 +220,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_an = sub.add_parser("analyze", help="give stem files a beat grid and section cues "
                                           "that Mixxx reads")
     _add_beat_options(p_an)
-    p_an.add_argument("files", nargs="+", help=".stem.mp4 files, or other MP4s")
     p_an.add_argument("--lyrics", metavar="JSON",
                       help="Apple Music lyrics saved by OutOfTheWoods, for one file "
                            "(default: the match in the folder under [lyrics])")
-    p_an.add_argument("--no-grid", action="store_true", help="leave the beat grid alone")
-    p_an.add_argument("--no-sections", action="store_true", help="add no section cues")
     p_an.add_argument("--audio-sections", action=argparse.BooleanOptionalAction, default=None,
                       help="detect sections from the stem audio with allin1 instead of "
                            "Apple Music lyrics, or --no-audio-sections to skip the fallback "
@@ -230,13 +240,11 @@ def build_parser() -> argparse.ArgumentParser:
                       help="also write the grid, and section cues on hotcues 9 to 32, to "
                            "Mixxx's library, for tracks already in it (default: write "
                            "under [mixxx])")
-    p_an.add_argument("--mixxx-library", help="mixxxdb.sqlite, or the folder holding it")
-    p_an.add_argument("--replace-grid", action="store_true",
-                      help="replace a grid whose BPM is locked in Mixxx's library, which "
-                           "is otherwise kept")
-    p_an.add_argument("--replace-cues", action="store_true",
-                      help="replace hotcues 9 to 32 in Mixxx's library that bejeweled did "
-                           "not set, which are otherwise kept")
+    _add_mixxx_options(p_an)
+    p_import = sub.add_parser("import", help="copy embedded grids and sections into Mixxx",
+                              description="Restore embedded grids and section cues without analysis. "
+                                          "Add the tracks to Mixxx first, then quit Mixxx.")
+    _add_mixxx_options(p_import)
 
     mig = sub.add_parser("migrate", help="copy Mixxx cues and grids between renders")
     mig.add_argument("source", help="original track or folder of .stem.mp4 files")
@@ -299,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         handler = {
             "separate": _separate, "convert": _convert, "analyze": _analyze, "detect": _detect,
-            "migrate": _migrate,
+            "migrate": _migrate, "import": _import_tags,
             "recolor": _recolor, "palette": _palette, "info": _info, "config": _config, "mcp": _mcp,
         }[args.command]
 
@@ -834,6 +842,27 @@ def _migrate(args):
     return int(bool(skipped))
 
 
+def _import_tags(args) -> int:
+    cfg = config.load()
+    failed = 0
+    for number, path in enumerate(args.files, 1):
+        if len(args.files) > 1:
+            print(f"[{number}/{len(args.files)}] {os.path.basename(path)}")
+        try:
+            result = jobs.import_file(
+                path, cfg, grid=not args.no_grid, sections=not args.no_sections,
+                mixxx_library=args.mixxx_library, replace_grid=args.replace_grid,
+                replace_cues=args.replace_cues)
+        except (FFmpegError, ValueError, OSError) as exc:
+            print(f"  {path}: {exc}", file=sys.stderr)
+            failed += 1
+            continue
+        _report_mixxx(result.mixxx)
+        if result.left_out:
+            print(f"  left out {', '.join(result.left_out)}")
+    return int(bool(failed))
+
+
 def _analyze(args) -> int:
     if args.lyrics and len(args.files) > 1:
         raise ValueError("--lyrics is one song's, so it takes one file")
@@ -938,7 +967,8 @@ def _report_mixxx(done) -> None:
                 print("  kept the grid the track has in Mixxx, its BPM is locked, pass "
                       "--replace-grid to replace it")
             if done["cues"]:
-                print(f"  wrote {done['cues']} section cues to Mixxx's library, from hotcue 9")
+                noun = "cue" if done["cues"] == 1 else "cues"
+                print(f"  wrote {done['cues']} section {noun} to Mixxx's library, from hotcue 9")
                 if done["moved"]:
                     print(f"  took {done['moved']} section cues an earlier version put on 1 to 8 off them")
             elif done["kept_cues"]:

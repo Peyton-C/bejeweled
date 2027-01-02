@@ -179,6 +179,68 @@ def after_write(stem_set: StemSet, out_path: str, cfg: dict, analyze: bool | Non
             stem_set.extra["analysis"] = analyze_file(out_path, cfg, mixxx=False)
 
 
+def import_file(path: str, cfg: dict, *, grid: bool = True, sections: bool = True,
+                mixxx_library: str | None = None, replace_grid: bool = False,
+                replace_cues: bool = False) -> Analyzed:
+    """Restore existing tags to Mixxx. Never run a tracker or write to the MP4."""
+    from pcmusic import mp4tags, serato
+    from pcmusic import sections as sec
+    from . import ffmpeg as ff, mixxx as mx
+
+    if not grid and not sections:
+        raise ValueError("--no-grid and --no-sections leave nothing to import")
+    if (replace_grid and not grid) or (replace_cues and not sections):
+        raise ValueError("only replace the grid or cues you are importing")
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"no such file: {path}")
+    if not path.lower().endswith((".mp4", ".m4a")):
+        raise ValueError(f"expected an MP4 or M4A file: {path}")
+
+    library = mx.open_library(mixxx_library, cfg)
+    library.check_closed()
+    info = ff.probe(ff.find_ffmpeg(), path)
+    duration = float(info.get("format", {}).get("duration") or 0)
+    if not 0 < duration < float("inf"):
+        raise ValueError("missing track duration")
+    tags = mp4tags.read_freeform(path, BEJEWELED_MEAN)
+    result = Analyzed(path)
+    if grid:
+        history = tags.get(GRIDS_TAG, "").split()
+        # Mixxx can remove the Serato tag when exporting metadata. The history
+        # survives, with the most recent analysis on its last line.
+        text = history[-1] if history else mp4tags.read_freeform(path, serato.MEAN).get(serato.BEATGRID)
+        if text:
+            try:
+                found = serato.read_grid("".join(text.split()))
+                # Mixxx's encoder takes unsigned frame numbers. Reject invalid
+                # positions and unbounded beat maps before asking it to encode.
+                if (not 0 <= found.beat_zero <= duration or min(found.tempos) <= 0
+                        or found.beat_at(duration) - found.beat_at(0) > 1_000_000):
+                    raise ValueError("invalid beat range")
+            except (ValueError, ArithmeticError, IndexError, struct.error) as exc:
+                raise ValueError(f"invalid embedded grid: {exc}") from exc
+            result.grid = found
+    if sections and tags.get(SECTIONS_TAG):
+        try:
+            result.cues = sec.from_sections_tag(tags[SECTIONS_TAG])
+            for cue in result.cues:
+                if (not isinstance(cue.label, str) or not cue.label or not 0 <= cue.start <= duration
+                        or not re.fullmatch(r"#[0-9a-fA-F]{6}", cue.color)):
+                    raise ValueError("invalid section cue")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise ValueError(f"invalid embedded sections: {exc}") from exc
+    if result.grid is None and not result.cues:
+        raise ValueError(f"no requested grid or section tags in {path}")
+    kept, result.left_out = sec.fit_cues(result.cues, mx.SECTION_CUES)
+    mx.check_import(library, path, len(kept))
+    result.mixxx = library.write(path, result.grid, duration, kept,
+                                 replace_grid=replace_grid, replace_cues=replace_cues)
+    if not result.mixxx["in_library"]:
+        raise ValueError(f"add {path} to Mixxx first")
+    return result
+
+
 def analyze_file(path: str, cfg: dict, *, grid: bool = True, lyrics: str | None = None,
                  sections: bool = True, audio_sections: bool | None = None,
                  beat_model: str | None = None, decoder: str | None = None,

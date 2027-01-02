@@ -10,6 +10,28 @@ bejeweled festival rip "Kill Bill" --analyze
 
 Both beat trackers bring PyTorch, so bejeweled only installs them when asked. `rip`, `separate`, `combine` and `convert` take `--analyze` to analyse what they write, or set `on_write = true` under `[analyze]` to always do it.
 
+## Mixxx import
+`bejeweled import` copies the saved grid and section cues into Mixxx without running analysis or changing the file. You need no PyTorch. Add the tracks to Mixxx first, then quit it.
+
+```sh
+bejeweled import track.stem.mp4
+bejeweled import ~/Music/Stems/*.stem.mp4 --no-grid
+```
+
+bejeweled reads the latest grid in `bejeweled:grids`, falling back to the Serato grid when there is no history. It reads `bejeweled:sections` into hotcues 9 to 32. A file with only one of the two keeps the other setting in Mixxx.
+
+| Option | Effect |
+| --- | --- |
+| `--no-grid` | Import section cues only |
+| `--no-sections` | Import the grid only |
+| `--replace-grid` | Replace a locked grid |
+| `--replace-cues` | Replace other hotcues on 9 to 32 as well as earlier section cues |
+| `--mixxx-library` | Choose `mixxxdb.sqlite` or its folder |
+
+A saved loop on a pad needed for a section blocks the import for that track. Pass `--no-sections` to import just the grid. A batch continues past missing tracks and invalid tags and exits with status 1 if any failed.
+
+To copy your own cues or loops from another track, use [Mixxx migration](migrate.md).
+
 ## Beat trackers
 Beat This is the default. PhaseIt tracks the mix alone and needs Python 3.12. bejeweled downloads the weights on first use.
 
